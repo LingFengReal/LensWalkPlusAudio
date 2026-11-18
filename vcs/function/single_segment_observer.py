@@ -124,6 +124,7 @@ class SingleSegmentObserver(BaseVideoObserver):
             group_intervals=[interval],
             meta=meta,
             subject_registry=use_subject_registry,
+            video_path=params["video_path"],
         )
 
         observations = [Observation(**res) for res in mllm_results]

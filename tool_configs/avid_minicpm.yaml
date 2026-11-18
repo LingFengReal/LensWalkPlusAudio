@@ -1,0 +1,27 @@
+# Separate from original visual-QA configs. Environment overrides URLs/keys only.
+planner:
+  base_url: http://127.0.0.1:8010/v1
+  model: Qwen3.8-27B
+  timeout: 360
+  max_tokens: 4096
+  extra_body:
+    chat_template_kwargs: {enable_thinking: false}
+observer:
+  backend: minicpm
+  base_url: http://127.0.0.1:8011
+  model: MiniCPM-o-4_5
+  timeout: 360
+  max_tokens: 768
+  extra_body: {enable_thinking: false}
+sampling:
+  fps: 1.0
+  frames_per_window: 8
+  window_seconds: 8.0
+  max_edge: 512
+  retries: 0
+budget:
+  frames: 256
+  audio_seconds: 256.0
+  observer_calls: 32
+max_turns: 16
+fixed_count: 32

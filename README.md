@@ -15,6 +15,13 @@ LensWalk is an agentic framework for long-video understanding. Instead of feedin
 
 The public release contains the LensWalk inference path, the VCS observation tools, tool configuration, benchmark readers for JSON/JSONL video QA data, and smoke tests. Training code and benchmark annotation files are not included.
 
+For the added AVID audio-visual conflict experiments (B0–B3), synchronized media
+input, shared evidence budgets and offline event scoring, see
+[AVID testing guide (中文)](docs/AVID_TESTING.md).
+
+For native annotation preparation and protocol checks on the six benchmarks in
+the LensWalk paper, see [Paper benchmark QA entry (中文)](docs/PAPER_BENCHMARKS.md).
+
 ## Method Overview
 
 LensWalk organizes inference as a reason-plan-observe loop:

@@ -196,7 +196,7 @@ class BaseDatasetReader(ABC):
         if a is not None:
             sample["golden_answer"] = a
         if vp is not None:
-            if isinstance(vp, str) and not vp.lower().endswith(".mp4"):
+            if isinstance(vp, str) and not os.path.splitext(vp)[1]:
                 vp = vp + ".mp4"
             
             if isinstance(vp, str) and self.video_root and not os.path.isabs(vp):

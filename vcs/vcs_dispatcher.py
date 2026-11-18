@@ -117,12 +117,16 @@ class VCSDispatcher(ToolDispatcher):
         agent_tool_call: str = 'return', 
         strict_call: bool = True,
         subject_registry: bool = False,
+        evidence_runtime: Any = None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
         self.agent_tool_call = agent_tool_call
         self.strict_call = strict_call
         self.subject_registry = bool(subject_registry)
+        # Opt-in AVID path. Existing visual QA tools and local changes retain
+        # their original behavior when this is unset.
+        self.evidence_runtime = evidence_runtime
         
     def parse_tool_call(self, raw: Any):
         if getattr(self, "agent_tool_call", None) == "return":
@@ -195,15 +199,24 @@ class VCSDispatcher(ToolDispatcher):
             args["prompt_time_range"] = float(ctx.prompt_time_range)
 
         name = tool_call["name"].lower()
-        if name == "segment_probe":
+        # Config files expose the public ``*_observer`` names, while some
+        # legacy callers still use the internal probe names.  Normalize both
+        # forms; otherwise public scan_observer calls bypass scan validation.
+        if name in {"segment_probe", "segment_observer"}:
             args = self._normalize_single(args, ctx)
-        elif name == "stitched_probe":
+        elif name in {"stitched_probe", "stitched_observer"}:
             args = self._normalize_stitched(args, ctx)
-        elif name == "partitioned_parallel":
+        elif name in {"partitioned_parallel", "scan_observer"}:
             args = self._normalize_scan(args, ctx)
         else:
             # Other tools: still clip any common interval keys if present
             args = self._normalize_best_effort(args, ctx)
+
+        if self.evidence_runtime is not None and name in {
+            "segment_probe", "segment_observer", "stitched_probe", "stitched_observer",
+            "partitioned_parallel", "scan_observer",
+        }:
+            return self.evidence_runtime.call(name, args)
 
         tool = self._registry.get(name)
         if tool is None:
@@ -389,14 +402,23 @@ class VCSDispatcher(ToolDispatcher):
 
         segs: List[Dict[str, Any]] = []
         for seg in args["segments"]:
-            if not isinstance(seg, dict) or "interval" not in seg:
+            if not isinstance(seg, dict):
                 # skip malformed entries
                 continue
-            ci = self._clip_interval(seg["interval"], ctx)
+            # The public function schema represents each stitched segment as
+            # {start_sec, end_sec, fps?}; older callers use {interval: {...},
+            # fps?}.  Accept both forms before clipping.
+            raw_interval = seg.get("interval", seg)
+            if not isinstance(raw_interval, dict):
+                continue
+            ci = self._clip_interval(raw_interval, ctx)
             if ci is None:
                 continue  # drop empty/out-of-range pieces
-            # carry optional fps as-is; do not assign defaults here
-            segs.append({**seg, "interval": ci})
+            normalized_seg = {"interval": ci}
+            # Carry optional fps as-is; do not assign defaults here.
+            if seg.get("fps") is not None:
+                normalized_seg["fps"] = seg["fps"]
+            segs.append(normalized_seg)
         if not segs:
             raise ValueError("no valid segments remain after clipping")
 
@@ -419,15 +441,31 @@ class VCSDispatcher(ToolDispatcher):
         if gi is None:
             raise ValueError("global_interval is outside video duration after clipping")
 
-        # Respect the tool contract: exactly one of num_slices / slice_duration_sec
+        # Respect the tool contract: exactly one of num_slices / slice_duration_sec.
+        # Some OpenAI-compatible backends emit both optional fields as null (or
+        # omit both) even when the tool description asks for a partitioning
+        # strategy.  A fixed, documented default keeps that serialization quirk
+        # from turning a valid broad scan into a failed tool call.
         ns = args.get("num_slices")
         sd = args.get("slice_duration_sec")
-        if (ns is None and sd is None) or (ns is not None and sd is not None):
-            # Do not fix silently; surface to caller for clarity
-            raise ValueError("Provide exactly one of 'num_slices' or 'slice_duration_sec'")
+        if ns is None and sd is None:
+            ns = 10
+        elif ns is not None and sd is not None:
+            # Strict tool schemas require optional fields to be present, and
+            # some local models populate both instead of setting one to null.
+            # Prefer the explicit slice count: it is deterministic and avoids
+            # wasting a planner turn on a recoverable serialization error.
+            sd = None
 
         out = dict(args)
         out["global_interval"] = gi
+        # Do not leave an explicit JSON null in the call forwarded to the tool.
+        if ns is not None:
+            out["num_slices"] = int(ns)
+            out.pop("slice_duration_sec", None)
+        else:
+            out["slice_duration_sec"] = float(sd)
+            out.pop("num_slices", None)
         return out
 
     def _normalize_best_effort(self, args: Dict[str, Any], ctx: CallContext) -> Dict[str, Any]:

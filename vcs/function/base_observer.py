@@ -1,3 +1,4 @@
+from utils.qa_runtime import build_qa_client
 
 from abc import abstractmethod
 import json
@@ -161,7 +162,7 @@ class BaseVideoObserver(ToolBase):
             raise RuntimeError("The openai SDK is not installed. Install it with `pip install openai`.")
         if not self.openai_key:
             raise ValueError("API backend requires openai_key.")
-        client = OpenAI(api_key=self.openai_key, base_url=self.openai_base_url)
+        client = build_qa_client(OpenAI, role="observer", api_key=self.openai_key, base_url=self.openai_base_url)
         model_name = self.mllm_backend.get("model", "gpt-4o-mini")
         return client, model_name
     
@@ -319,6 +320,9 @@ class BaseVideoObserver(ToolBase):
     def _build_messages(self, user_content: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Build API messages with the tool-level system prompt."""
         sys_prompt = getattr(self, "system_prompt", "You are a helpful visual analysis assistant.")
+        from utils.qa_audio import audio_policy, AUDIO_SYSTEM_PROMPT
+        if audio_policy():
+            sys_prompt = AUDIO_SYSTEM_PROMPT
         return [
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": user_content},
@@ -464,6 +468,7 @@ class BaseVideoObserver(ToolBase):
         meta: Optional[List[Dict[str, Any]]] = None,
         *,
         subject_registry: bool = False,
+        video_path: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Call the configured multimodal backend for each frame group."""
         backend_type = (self.mllm_backend.get("type") if self.mllm_backend else None) or "api"
@@ -496,6 +501,18 @@ class BaseVideoObserver(ToolBase):
                     total_interval=group_total_interval,
                     extra_user_prompt=SUBJECT_REGISTRY_JSON_PROMPT if use_subject_registry else None,
                 )
+                from utils.qa_audio import audio_policy, audio_parts, contract_failure
+                if audio_policy():
+                    try:
+                        if not video_path or not group_intervals:
+                            raise ValueError('Audio QA requires the source video and exact tool intervals')
+                        intervals = group_intervals[idx]
+                        if not isinstance(intervals, list):
+                            intervals = [intervals]
+                        user_content.extend(audio_parts(video_path, intervals))
+                    except Exception as exc:
+                        contract_failure(str(exc))
+                        raise
                 messages = self._build_messages(user_content)
 
                 try:

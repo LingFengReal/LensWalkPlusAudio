@@ -4,6 +4,7 @@ from typing import List, Dict, Any, Tuple, Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import math
 import os
+import json
 from multiprocessing import cpu_count
 
 from .data_models import Budget, TimeInterval
@@ -115,6 +116,36 @@ def _generate_indices_per_piece(
             indices = np.array([mid_f], dtype=int)
         per_piece.append(indices.astype(int).tolist())
     return per_piece
+
+
+def _cap_index_groups(groups: List[List[int]], cap: Optional[int]) -> List[List[int]]:
+    """Keep temporal coverage while bounding the number of submitted frames."""
+    if cap is None or cap <= 0 or sum(map(len, groups)) <= cap:
+        return groups
+    active = [i for i, group in enumerate(groups) if group]
+    quotas = [0] * len(groups)
+    if cap < len(active):
+        for position in np.linspace(0, len(active)-1, cap, dtype=int):
+            quotas[active[int(position)]] = 1
+    else:
+        for i in active:
+            quotas[i] = 1
+        remaining = cap-len(active)
+        capacities = [len(group)-quotas[i] for i, group in enumerate(groups)]
+        total = sum(capacities)
+        if remaining and total:
+            ideal = [remaining*n/total for n in capacities]
+            additions = [int(n) for n in ideal]
+            for i, n in enumerate(additions):
+                quotas[i] += n
+            leftover = remaining-sum(additions)
+            order = sorted(active, key=lambda i: (-(ideal[i]-additions[i]), i))
+            for i in order:
+                if leftover and quotas[i] < len(groups[i]):
+                    quotas[i] += 1
+                    leftover -= 1
+    return [[group[int(i)] for i in np.linspace(0, len(group)-1, quota, dtype=int)]
+            if quota else [] for group, quota in zip(groups, quotas)]
 
 
 def _multithread_read_and_resize(
@@ -341,6 +372,17 @@ def extract_and_resize_frames(
             scale = max_total_frames / expected
             pieces = [(s, e, max(fps * scale, 1e-6)) for (s, e, fps) in pieces]
 
+    # Opt in only for the new experiment; older frozen profiles retain their
+    # historical sampler. Apply the cap before decoding to keep metadata aligned.
+    hard_cap = False
+    slice_cap = None
+    profile_path = os.environ.get('LENSWALK_QA_PROFILE')
+    if profile_path:
+        with open(profile_path, encoding='utf-8') as stream:
+            policy = json.load(stream).get('sampling', {})
+            hard_cap = bool(policy.get('enforce_hard_frame_budget', False))
+            slice_cap = policy.get('scan_max_frames_per_slice')
+
     def _build_bins(start_sec: float, end_sec: float, bin_size_sec: float) -> List[Tuple[float, float]]:
         if bin_size_sec <= 0:
             return [(start_sec, end_sec)]
@@ -367,6 +409,10 @@ def extract_and_resize_frames(
 
     if keep_segment:
         indices_per_piece = _generate_indices_per_piece(pieces, video_fps)
+        if hard_cap:
+            if slice_cap:
+                indices_per_piece = [_cap_index_groups([group], int(slice_cap))[0] for group in indices_per_piece]
+            indices_per_piece = _cap_index_groups(indices_per_piece, max_total_frames)
         frames_grouped = _multithread_read_grouped(
             video_path=video_path,
             indices_per_piece=indices_per_piece,
@@ -403,6 +449,8 @@ def extract_and_resize_frames(
 
     else:
         sorted_indices = _generate_indices_for_pieces(pieces, video_fps)
+        if hard_cap:
+            sorted_indices = _cap_index_groups([sorted_indices], max_total_frames)[0]
         frames = _multithread_read_and_resize(
             video_path=video_path,
             sorted_indices=sorted_indices,

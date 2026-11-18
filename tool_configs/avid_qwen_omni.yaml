@@ -1,0 +1,27 @@
+planner:
+  base_url: http://127.0.0.1:8010/v1
+  model: Qwen3.8-27B
+  timeout: 360
+  max_tokens: 4096
+  extra_body:
+    chat_template_kwargs: {enable_thinking: false}
+observer:
+  backend: qwen_omni
+  base_url: http://127.0.0.1:8012/v1
+  model: Qwen3-Omni-30B-A3B-Thinking
+  timeout: 360
+  max_tokens: 2048
+  extra_body:
+    mm_processor_kwargs: {use_audio_in_video: false, max_pixels: 262144}
+sampling:
+  fps: 1.0
+  frames_per_window: 8
+  window_seconds: 8.0
+  max_edge: 512
+  retries: 0
+budget:
+  frames: 256
+  audio_seconds: 256.0
+  observer_calls: 32
+max_turns: 16
+fixed_count: 32

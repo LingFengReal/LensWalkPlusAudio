@@ -1,0 +1,146 @@
+# Local-model QA profile; this is not the paper-exact frame budget.
+# Scan: 30 frames per slice; segment: 32; stitch: 32 (paper appendix: 128).
+# Use max_turns=20 explicitly. The MiniCPM processor still enforces 8192 input tokens.
+tools:
+  - name: segment_observer
+    class: single_segment_observer
+    description: >
+      Inspect one focused video interval. Use it to verify an event after a
+      broad scan or to investigate a known timestamp.
+    base_fps: &segment_fps 1.0
+    base_frame_num: &segment_frames 32
+    defs:
+      TimeInterval:
+        type: object
+        properties:
+          start_sec: { type: number, minimum: 0 }
+          end_sec: { type: number, exclusiveMinimum: 0 }
+        required: [start_sec, end_sec]
+        additionalProperties: false
+    arguments:
+      interval:
+        description: Time range to inspect.
+        $ref: "#/$defs/TimeInterval"
+        required: true
+      query:
+        description: Focused visual question for this interval.
+        type: string
+        required: true
+      fps:
+        description: Sampling rate; defaults to 1 fps and is capped by the frame budget.
+        type: number
+        exclusiveMinimum: 0
+        default: *segment_fps
+      max_total_frames:
+        description: Maximum sampled frames for this call; capped at 32.
+        type: integer
+        minimum: 1
+        default: *segment_frames
+
+  - name: stitched_observer
+    class: stitched_segment_observer
+    description: >
+      Compare or summarize multiple time intervals in one visual observation.
+    _type: func
+    base_fps: &stitch_global_fps 0.5
+    base_segment_fps: &stitch_segment_fps 1.0
+    base_frame_num: &stitch_frames 32
+    defs:
+      TimeInterval:
+        type: object
+        properties:
+          start_sec: { type: number, minimum: 0 }
+          end_sec: { type: number, exclusiveMinimum: 0 }
+        required: [start_sec, end_sec]
+        additionalProperties: false
+      SubTimeIntervalWFPS:
+        type: object
+        properties:
+          start_sec: { type: number, minimum: 0 }
+          end_sec: { type: number, exclusiveMinimum: 0 }
+          fps: { type: number, exclusiveMinimum: 0, default: *stitch_segment_fps }
+        required: [start_sec, end_sec]
+        additionalProperties: false
+    arguments:
+      segments:
+        description: Non-empty intervals to compare or emphasize.
+        type: array
+        minItems: 1
+        items:
+          $ref: "#/$defs/SubTimeIntervalWFPS"
+        required: true
+      query:
+        description: Unified visual question for all selected intervals.
+        type: string
+        required: true
+      global_interval:
+        description: Optional full span used to sample background context at 0.5 fps.
+        $ref: "#/$defs/TimeInterval"
+      fps:
+        description: Global-context sampling rate; defaults to 0.5 fps.
+        type: number
+        exclusiveMinimum: 0
+        default: *stitch_global_fps
+      max_total_frames:
+        description: Maximum frames for this call; capped at 32.
+        type: integer
+        minimum: 1
+        default: *stitch_frames
+
+  - name: scan_observer
+    class: per_segment_scan_observer
+    description: >
+      Broadly search a video by dividing a global interval into slices. Use it
+      before focused inspection when the relevant moment is unknown.
+    _type: func
+    base_fps: &scan_fps 0.25
+    base_frame_num: &scan_frames 30
+    # Enables ScanObserver's per-slice budget path. Each slice is capped at 30
+    # frames, matching the paper setting rather than sharing one cap globally.
+    base_frame_num_per_slice: *scan_frames
+    defs:
+      TimeInterval:
+        type: object
+        properties:
+          start_sec: { type: number, minimum: 0 }
+          end_sec: { type: number, exclusiveMinimum: 0 }
+        required: [start_sec, end_sec]
+        additionalProperties: false
+    arguments:
+      global_interval:
+        description: Full time range to search.
+        $ref: "#/$defs/TimeInterval"
+        required: true
+      num_slices:
+        description: Number of equal scan slices. If omitted, the dispatcher uses 10.
+        type: integer
+        minimum: 1
+      slice_duration_sec:
+        description: Alternative fixed slice length; mutually exclusive with num_slices.
+        type: number
+        exclusiveMinimum: 0
+      query:
+        description: Event, object, or scene to locate.
+        type: string
+        required: true
+      fps:
+        description: Per-slice sampling rate; defaults to 0.25 fps.
+        type: number
+        exclusiveMinimum: 0
+        default: *scan_fps
+      max_total_frames:
+        description: Maximum frames per scan slice; capped at 30.
+        type: integer
+        minimum: 1
+        default: *scan_frames
+
+  - name: finish
+    class: finish
+    description: Call after confirming the final answer.
+    _type: func
+    arguments:
+      answer:
+        description: Final answer. For multiple-choice QA, give only the option letter.
+        type: string
+        required: true
+    defaults: {}

@@ -28,19 +28,47 @@ def _safe_literal_eval(text: str) -> Any:
 
 
 def _extract_answer(text: str) -> Optional[str]:
+    """Extract an explicitly stated multiple-choice answer.
+
+    Do not fall back to the first capital letter in a free-form response: a
+    sentence such as "Option A is tempting, but B is correct" was previously
+    scored as A.  This function accepts unambiguous final-answer formats only.
+    """
     if not isinstance(text, str):
         text = "None"
+
+    stripped = text.strip()
+    # The normal LensWalk finish payload is just an option letter.
+    if re.fullmatch(r"[A-Z]", stripped, flags=re.IGNORECASE):
+        return stripped.upper()
+
     m = re.search(r"<answer>(.*?)</answer>", text, flags=re.DOTALL)
     if m:
-        inner = re.search(r"\b([A-Z])\b", m.group(1))
-        if inner:
-            return inner.group(1)
+        inner = m.group(1).strip()
+        if re.fullmatch(r"[A-Z]", inner, flags=re.IGNORECASE):
+            return inner.upper()
     boxed = re.search(r"\\?\s*boxed\s*\{\s*([A-Z])\s*\}", text, flags=re.IGNORECASE)
     if boxed:
         return boxed.group(1).upper()
-    global_first = re.search(r"[A-Z]", text)
-    if global_first:
-        return global_first.group(0)
+
+    # In a sentence, require an explicit commitment marker.  A bare phrase
+    # like "Option A is possible" is deliberation, not a final answer.
+    explicit = re.search(
+        r"\b(?:final\s+answer|answer|option|choice)\s*(?:is|:|=|-)\s*"
+        r"(?:option\s*)?\(?([A-Z])\)?\b",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if explicit:
+        return explicit.group(1).upper()
+
+    short_form = re.fullmatch(
+        r"(?:the\s+)?(?:final\s+)?(?:answer|option|choice)\s*\(?([A-Z])\)?",
+        stripped,
+        flags=re.IGNORECASE,
+    )
+    if short_form:
+        return short_form.group(1).upper()
 
     return None
 

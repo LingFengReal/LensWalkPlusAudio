@@ -21,6 +21,7 @@ class ScanObserver(BaseVideoObserver):
         *,
         base_fps: float = 1.0,
         base_frame_num: int = 128,
+        base_frame_num_per_slice: Optional[int] = None,
         base_max_edge_length: int = 512,
         base_prompt_time_range: float = 10.0,
         openai_base_url: Optional[str] = None,
@@ -71,6 +72,11 @@ class ScanObserver(BaseVideoObserver):
             **base_kwargs
         )
         self.base_prompt_time_range = float(base_prompt_time_range)
+        self.base_frame_num_per_slice = (
+            int(base_frame_num_per_slice)
+            if base_frame_num_per_slice is not None
+            else None
+        )
 
     def _split_intervals(
         self,
@@ -131,7 +137,7 @@ class ScanObserver(BaseVideoObserver):
         max_total_frames = params.get("max_total_frames", None)
         if max_total_frames is None:
             max_total_frames = int(self.base_frame_num)
-        max_total_frames = min(max_total_frames, self.base_frame_num)
+        max_total_frames = min(int(max_total_frames), self.base_frame_num)
         
         intervals = self._split_intervals(gi, num_slices, slice_duration_sec)
         if not intervals:
@@ -158,15 +164,44 @@ class ScanObserver(BaseVideoObserver):
                 basis = min(lens) if lens else 0.0
                 prompt_time_range = max(self.base_prompt_time_range, (basis / 5.0) if basis > 0 else self.base_prompt_time_range)
 
-        frames_by_segment, budget, meta = extract_and_resize_frames(
-            video_path=params["video_path"],
-            segments=segments,
-            max_edge_length=max_edge_length,
-            max_total_frames=max_total_frames,
-            num_workers=num_workers,
-            keep_segment=True,
-            prompt_time_range=prompt_time_range
-        )
+        if self.base_frame_num_per_slice is None:
+            frames_by_segment, budget, meta = extract_and_resize_frames(
+                video_path=params["video_path"],
+                segments=segments,
+                max_edge_length=max_edge_length,
+                max_total_frames=max_total_frames,
+                num_workers=num_workers,
+                keep_segment=True,
+                prompt_time_range=prompt_time_range
+            )
+        else:
+            # The paper's Scan budget is specified per slice.  Sample every
+            # slice independently so a long scan cannot consume the whole
+            # budget before later slices are observed.
+            per_slice_cap = min(max_total_frames, self.base_frame_num_per_slice)
+            frames_by_segment = []
+            frame_indices: List[int] = []
+            sampled_frames = 0
+            meta = [] if prompt_time_range is not None else None
+            for segment in segments:
+                frame_groups, slice_budget, slice_meta = extract_and_resize_frames(
+                    video_path=params["video_path"],
+                    segments=[segment],
+                    max_edge_length=max_edge_length,
+                    max_total_frames=per_slice_cap,
+                    num_workers=num_workers,
+                    keep_segment=True,
+                    prompt_time_range=prompt_time_range,
+                )
+                frames_by_segment.extend(frame_groups)
+                sampled_frames += slice_budget.sampled_frames_count
+                frame_indices.extend(slice_budget.frame_indices)
+                if meta is not None and slice_meta is not None:
+                    meta.extend(slice_meta)
+            budget = Budget(
+                sampled_frames_count=sampled_frames,
+                frame_indices=sorted(set(frame_indices)),
+            )
 
         use_subject_registry = bool(params.get("subject_registry", False))
 
@@ -176,6 +211,7 @@ class ScanObserver(BaseVideoObserver):
             group_intervals=intervals,
             meta=meta,
             subject_registry=use_subject_registry,
+            video_path=params["video_path"],
         )
 
         observations = [Observation(**res) for res in mllm_results]

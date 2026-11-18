@@ -24,3 +24,14 @@ tests/fixtures/videos/*.mp4
 benchmarks/videos/
 data/
 videos/
+
+# --- LensWalkPlusAudio: never publish data, local tests, logs or credentials ---
+dataset/
+my_test/
+api_env.sh
+*.env.sh
+*.mp4
+*.wav
+*.mkv
+*.webm
+*.jsonl.gz

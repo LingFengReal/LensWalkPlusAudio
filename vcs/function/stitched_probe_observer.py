@@ -159,6 +159,7 @@ class StitchedProbeObserver(BaseVideoObserver):
             group_intervals=coverage if len(coverage)==1 else [coverage],
             meta=meta,
             subject_registry=use_subject_registry,
+            video_path=params["video_path"],
         )
 
         observations = [Observation(**res) for res in mllm_results]
