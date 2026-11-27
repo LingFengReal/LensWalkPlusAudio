@@ -69,7 +69,18 @@ class ScriptArgs:
 SKIP_KEYS = {"resume", "resume_log_path", "workers", "batch_size"}
 
 def _resolve_prompt(ref: str, **fmt_kwargs) -> str:
-    prompt = getattr(prompts, ref, ref)
+    if ref == "VCS_REASON_PROMPT_AVDIAG":
+        # AVDiag M2 prompt lives in utils/avdiag.py so vcs/prompts stays identical to lenswalk_origin.
+        from utils.avdiag import avdiag_reason_prompt
+        prompt = avdiag_reason_prompt()
+    elif ref == "VCS_REASON_PROMPT_AVDIAG_V2":
+        from utils.avdiag import avdiag_reason_prompt_v2
+        prompt = avdiag_reason_prompt_v2()
+    elif ref == "VCS_REASON_PROMPT_AVDIAG_V2_FREE":
+        from utils.avdiag import avdiag_reason_prompt_v2_free
+        prompt = avdiag_reason_prompt_v2_free()
+    else:
+        prompt = getattr(prompts, ref, ref)
     if fmt_kwargs:
         try:
             return prompt.format(**fmt_kwargs)
@@ -786,6 +797,18 @@ def main():
             "chat_history": strip_image_urls(session["chat_history"]),
             "subject_registry": session["subject_registry_state"].subject_registry,
         }
+        from utils.avdiag import avdiag_policy
+        if avdiag_policy():
+            turns = session.get("avdiag_turns", [])
+            conversation_record["avdiag"] = {
+                "diagnoses": turns,
+                "diagnosis_compliance": (sum(t["diagnosis"] is not None for t in turns) / len(turns)) if turns else None,
+                "guard_rejections": session.get("avdiag_guard_rejections", 0),
+                "blind_listening_used": session.get("avdiag_blind_done", False),
+                "options_injected": session.get("avdiag_options_injected", 0),
+                "verification_calls": session.get("avdiag_verifications", 0),
+                "finish_deferred": session.get("avdiag_finish_deferred", 0),
+            }
         with open(conversations_file, "a", encoding="utf-8") as _cf:
             _cf.write(json.dumps(conversation_record, ensure_ascii=False) + "\n")
 
@@ -835,6 +858,9 @@ def main():
                 ready_sessions.add(idx)
 
         BASE_ALLOWED = {"segment_observer", "stitched_observer", "scan_observer", "finish"}
+        # AVDiag M1: expose the blind-listening tool only when the tool config registers it
+        # (origin / short_v1 configs do not, so their per-turn tool lists are unchanged).
+        BASE_ALLOWED |= {"audio_observer"} & set(tool_names)
         LIMIT_TOOL_NAMES = {"scan_observer"}
         for sid in list(ready_sessions):
             session = active_sessions.get(sid)
@@ -940,6 +966,13 @@ def main():
                     continue
 
                 session["chat_history"].append(output_message.model_dump())
+                from utils.avdiag import avdiag_policy, extract_diagnosis
+                if avdiag_policy():
+                    # AVDiag M2: log the Planner's diagnostic state for this turn (never blocks).
+                    session.setdefault("avdiag_turns", []).append({
+                        "turn": session["turn_cnt"],
+                        "diagnosis": extract_diagnosis(output_message.content or ""),
+                    })
 
                 tool_specs = []
                 if tool_calls:
@@ -959,6 +992,49 @@ def main():
                     for parsed, tool_call_json in tool_specs:
                         tool_name = (parsed.get("name") if isinstance(parsed, dict) else None) \
                                     or tool_call_json.get("function", {}).get("name")
+                        from utils.avdiag import guard_message, BLIND_TOOL, finish_guard_message, prepare_blind_call
+                        rejection = guard_message(
+                            tool_name, (parsed.get("arguments") if isinstance(parsed, dict) else None) or {},
+                            session["item"]["question"], session.get("avdiag_blind_done", False))
+                        finish_deferral = False
+                        if not rejection:
+                            # AVDiag v2: defer an unverified finish on an alignment question (once).
+                            rejection = finish_guard_message(
+                                tool_name, session["item"]["question"], session.get("avdiag_verified", False),
+                                session.get("avdiag_finish_deferred", 0) > 0,
+                                args.max_turns - session["turn_cnt"] - 1)
+                            if rejection:
+                                finish_deferral = True
+                                session["avdiag_finish_deferred"] = session.get("avdiag_finish_deferred", 0) + 1
+                        if rejection:
+                            # AVDiag M2-hard: reject a leading query instead of executing it.
+                            session["chat_history"].append({"tool_call_id": tool_call_json["id"], "role": "tool",
+                                                            "name": tool_name, "content": rejection})
+                            if not finish_deferral:
+                                session["avdiag_guard_rejections"] = session.get("avdiag_guard_rejections", 0) + 1
+                            with tool_log_lock:
+                                with open(callback_log_file, "a", encoding="utf-8") as f:
+                                    f.write(json.dumps({
+                                        "session_id": session["item"].get('id'), "tool_name": tool_name,
+                                        "tool_args": parsed.get("arguments") if isinstance(parsed, dict) else None,
+                                        "result": "[avdiag finish deferred]" if finish_deferral else "[avdiag guard rejected]", "interval": None, "frames_used": None,
+                                        "start_time": time.time(), "end_time": time.time(), "duration": 0.0,
+                                        "error": rejection}, ensure_ascii=False) + "\n")
+                            continue
+                        if (tool_name or "").lower() == BLIND_TOOL:
+                            session["avdiag_blind_done"] = True
+                            if isinstance(parsed, dict):
+                                # AVDiag v2: inject the full option list (audio questions) or normalize
+                                # the Planner's candidates (closed-set verification).
+                                prep = prepare_blind_call(tool_name, parsed.get("arguments") or {},
+                                                          session["item"]["question"])
+                                if prep["arguments"] is not None:
+                                    parsed["arguments"] = prep["arguments"]
+                                if prep["options_injected"]:
+                                    session["avdiag_options_injected"] = session.get("avdiag_options_injected", 0) + 1
+                                if prep["verification"]:
+                                    session["avdiag_verified"] = True
+                                    session["avdiag_verifications"] = session.get("avdiag_verifications", 0) + 1
                         if tool_name in LIMIT_TOOL_NAMES:
                             if not scan_allowed(session.get("scan_calls", 0)):
                                 session["chat_history"].append({

@@ -58,6 +58,34 @@ def test_audio_mode_rejects_visual_fallback():
         prepare_qa_messages([{'role': 'user', 'content': [image_part()]}], allow_audio=True)
 
 
+def _sine_parts(tmp_path):
+    video = tmp_path/'tone.mkv'
+    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=64x64:r=5:d=2',
+                    '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=16000:duration=2',
+                    '-c:v', 'libx264', '-c:a', 'pcm_s16le', '-y', str(video)], check=True)
+    return audio_parts(str(video), [{'start_sec': 0, 'end_sec': 2}])
+
+
+def test_audio_only_blind_listening(tmp_path):
+    """AVDiag M1: audio-only requests are accepted only when explicitly requested."""
+    parts = _sine_parts(tmp_path)
+    message = [{'role': 'user', 'content': [{'type': 'text', 'text': 'Describe the sound.'}]+parts}]
+    native, audit = prepare_qa_messages(message, allow_audio=True, audio_only=True)
+    assert audit['mode'] == 'audio_only_qa' and audit['images'] == 0 and audit['audio_samples'] == 32000
+    assert not any(isinstance(x, Image.Image) for x in native[0]['content'])
+    # Without the explicit flag the old contract still requires at least one image.
+    with pytest.raises(ValueError, match='sampled images'):
+        prepare_qa_messages(message, allow_audio=True)
+    # audio_only must not smuggle frames, must carry audio, and requires audio_qa.
+    with pytest.raises(ValueError, match='must not contain images'):
+        prepare_qa_messages([{'role': 'user', 'content': [image_part()]+parts}], allow_audio=True, audio_only=True)
+    with pytest.raises(ValueError, match='fallback'):
+        prepare_qa_messages([{'role': 'user', 'content': [{'type': 'text', 'text': 'x'}]}],
+                            allow_audio=True, audio_only=True)
+    with pytest.raises(ValueError, match='requires audio_qa'):
+        prepare_qa_messages(message, audio_only=True)
+
+
 def test_audio_response_requires_processor_confirmation(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from utils.qa_runtime import build_qa_client, _audit_value

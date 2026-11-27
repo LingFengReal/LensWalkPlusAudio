@@ -17,6 +17,15 @@ the timestamp bins attached to images. State uncertainty when evidence is weak.
 Follow the requested JSON schema, including observation and subject_registry.
 """
 
+# AVDiag M1 (blind listening): used only by vcs/function/audio_observer.py.
+AUDIO_ONLY_SYSTEM_PROMPT = """You are an audio evidence observer answering the user's query.
+You receive ONLY original audio clips and NO visual information. Never guess what the scene looks like.
+Identify sound sources from acoustic properties (timbre, rhythm, pitch, onsets, speech content).
+Quote actually audible speech; do not invent transcripts. Only the labelled audio windows were heard.
+For each distinct sound, give its time window and up to 3 candidate sources with a confidence
+(high/medium/low). If the sound is ambiguous or unclear, say so explicitly instead of guessing.
+"""
+
 
 def audio_policy():
     path = os.environ.get('LENSWALK_QA_PROFILE')

@@ -14,7 +14,14 @@ import numpy as np
 from PIL import Image
 
 
-def prepare_qa_messages(messages, max_images=128, allow_audio=False):
+def prepare_qa_messages(messages, max_images=128, allow_audio=False, audio_only=False):
+    """Parse a QA Observer request.
+
+    audio_only (AVDiag M1 "blind listening", opt-in, default off): the request must carry
+    original audio and NO images. All existing modes keep their previous checks.
+    """
+    if audio_only and not allow_audio:
+        raise ValueError("audio_only requires audio_qa")
     content = []
     image_count = 0
     text_chars = 0
@@ -70,12 +77,16 @@ def prepare_qa_messages(messages, max_images=128, allow_audio=False):
                 content.append(samples)
             else:
                 raise ValueError("Visual QA accepts text and images; raw audio is not enabled")
-    if not 1 <= image_count <= max_images:
+    if audio_only:
+        if image_count:
+            raise ValueError("Audio-only QA must not contain images")
+    elif not 1 <= image_count <= max_images:
         raise ValueError(f"Visual QA requires 1 to {max_images} sampled images")
     if allow_audio and not audio_samples:
         raise ValueError('Audio QA requires original waveform input; visual fallback is forbidden')
+    mode = "audio_only_qa" if audio_only else ("audio_visual_qa" if allow_audio else "visual_qa")
     return [{"role": "user", "content": content}], {
-        "mode": "audio_visual_qa" if allow_audio else "visual_qa", "images": image_count, "audio_samples": audio_samples,
+        "mode": mode, "images": image_count, "audio_samples": audio_samples,
         'audio_sample_rate': 16000 if audio_samples else None,
         'audio_windows': audio_windows,
         'audio_seconds': audio_samples/16000,

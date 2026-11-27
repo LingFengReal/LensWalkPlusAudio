@@ -82,7 +82,14 @@ def build_qa_client(factory, *, role, **kwargs):
         if audio_required:
             body = response.model_dump(mode='json')
             audit = body.get('input_audit', {})
-            if not (audit.get('mode') == 'audio_visual_qa' and audit.get('audio_samples', 0) > 0
+            # AVDiag M1: a blind-listening request must come back as audio_only_qa with zero images.
+            blind = bool(request.get('extra_body', {}).get('audio_only'))
+            expected_mode = 'audio_only_qa' if blind else 'audio_visual_qa'
+            if blind and audit.get('images', 0) != 0:
+                from utils.qa_audio import contract_failure
+                contract_failure('Blind-listening request was answered with images')
+                raise ValueError('Blind-listening request was answered with images')
+            if not (audit.get('mode') == expected_mode and audit.get('audio_samples', 0) > 0
                     and audit.get('processor_audio_tokens', 0) > 0):
                 from utils.qa_audio import contract_failure
                 contract_failure('Observer did not confirm processing original audio')
