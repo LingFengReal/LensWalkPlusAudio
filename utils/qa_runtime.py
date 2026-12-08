@@ -62,8 +62,19 @@ def build_qa_client(factory, *, role, **kwargs):
             raise ValueError(f"{role} model disagrees with frozen QA profile")
         request.update(policy["generation"])
         audio_required = role == 'observer' and profile.get('experiment', {}).get('audio', {}).get('enabled')
-        if audio_required:
-            request['extra_body'] = {**request.get('extra_body', {}), 'audio_qa': True}
+        # AVDiag M3: an internal visual-only pre-diagnosis request (marker set by base_observer) is sent
+        # without audio_qa, and must come back as visual_qa with zero audio samples.
+        extra = dict(request.get('extra_body', {}))
+        visual_only = bool(extra.pop('avdiag_visual_only', False))
+        if 'extra_body' in request:
+            request['extra_body'] = extra
+        if visual_only and not audio_required:
+            raise ValueError('avdiag_visual_only is only valid under the raw-audio QA policy')
+        if audio_required and visual_only:
+            request['extra_body'] = {**extra, 'audio_qa': False}
+            audio_required = False
+        elif audio_required:
+            request['extra_body'] = {**extra, 'audio_qa': True}
         request_id = str(uuid.uuid4())
         started = time.perf_counter()
         _write_event(audit_path, {"event": "request", "request_id": request_id,
@@ -79,6 +90,12 @@ def build_qa_client(factory, *, role, **kwargs):
         _write_event(audit_path, {"event": "response", "request_id": request_id,
                                  "role": role, "seconds": time.perf_counter()-started,
                                  "body": response})
+        if visual_only:
+            audit = response.model_dump(mode='json').get('input_audit', {})
+            if audit.get('mode') != 'visual_qa' or audit.get('audio_samples', 0) != 0 or not audit.get('images'):
+                from utils.qa_audio import contract_failure
+                contract_failure('Visual-only pre-diagnosis request was not answered as visual_qa')
+                raise ValueError('Visual-only pre-diagnosis request was not answered as visual_qa')
         if audio_required:
             body = response.model_dump(mode='json')
             audit = body.get('input_audit', {})

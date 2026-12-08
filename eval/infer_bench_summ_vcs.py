@@ -206,6 +206,9 @@ def main():
     print(f'Loading dataset {args.bench_name} ...')
 
     system_prompt = _resolve_prompt(args.system_prompt_ref, max_calls=args.max_turns)
+    # AVDiag M4 / M3 (opt-in via the QA profile): Planner rules appended after formatting; empty otherwise.
+    from utils.avdiag import system_prompt_addendum
+    system_prompt += system_prompt_addendum()
     usr_prompt_format = _resolve_prompt(args.usr_prompt_format_ref)
 
     client = build_qa_client(OpenAI, role="planner", api_key=openai_api_key, base_url=openai_api_base)
@@ -809,6 +812,26 @@ def main():
                 "verification_calls": session.get("avdiag_verifications", 0),
                 "finish_deferred": session.get("avdiag_finish_deferred", 0),
             }
+            from utils.avdiag import source_tags_enabled, count_source_tags, BLIND_TOOL
+            if source_tags_enabled():
+                # AVDiag M4 process metric: tags in audio-visual observer results (blind / pre-diagnosis excluded).
+                av = [m for m in session["chat_history"] if m.get("role") == "tool"
+                      and m.get("name") in {"scan_observer", "segment_observer", "stitched_observer"}
+                      and not str(m.get("tool_call_id", "")).startswith("avdiag_prediag_")]
+                tags = [count_source_tags(str(m.get("content", ""))) for m in av]
+                conversation_record["avdiag"]["source_tags"] = {
+                    "av_observations": len(av),
+                    "tagged_observations": sum(1 for t in tags if t["heard"] or t["inferred_from_visual"]),
+                    "heard": sum(t["heard"] for t in tags),
+                    "inferred_from_visual": sum(t["inferred_from_visual"] for t in tags),
+                }
+            if PREDIAG:
+                conversation_record["avdiag"]["pre_diagnosis"] = {
+                    "state": session.get("avdiag_prediag_state"),
+                    "shared_cached_observations": session.get("avdiag_prediag_shared"),
+                    "judgment": session.get("avdiag_prediag_judgment"),
+                    "error": session.get("avdiag_prediag_error"),
+                }
         with open(conversations_file, "a", encoding="utf-8") as _cf:
             _cf.write(json.dumps(conversation_record, ensure_ascii=False) + "\n")
 
@@ -819,6 +842,78 @@ def main():
         sid = session["i"]
         active_sessions.pop(sid, None)
         ready_sessions.discard(sid)
+
+    # AVDiag M3: pre-diagnosis observations, shared by every question on the same video.
+    from utils.avdiag import prediag_enabled
+    PREDIAG = prediag_enabled()
+    prediag_lock = Lock()
+    prediag_cache: Dict[str, Any] = {}          # video key -> Future of the two observations
+    prediag_fut2sess: Dict[Any, List[dict]] = {}
+
+    def _prediag_task(item: dict) -> Dict[str, Any]:
+        from utils.avdiag import prediag_calls
+        video_path = item.get('video_path') or item.get('video_path_abs')
+        duration = float(item.get('duration') or item.get('video_duration') or 0.0)
+        results = []
+        for call in prediag_calls(duration):
+            started = time.time()
+            err = None
+            try:
+                raw = vcs_agent.call_tool(call, video_path=video_path, duration_sec=duration)
+                text, _payload = _normalize_tool_result_payload(raw)
+                if isinstance(raw, tuple) and raw and isinstance(raw[0], str):
+                    text = raw[0]
+            except Exception as exc:
+                err = str(exc) or repr(exc)
+                text = None
+            with tool_log_lock:
+                with open(callback_log_file, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({
+                        "session_id": item.get('id'), "tool_name": call["name"], "tool_args": call["arguments"],
+                        "result": text, "avdiag_prediag": True, "interval": call["arguments"]["interval"],
+                        "frames_used": None, "start_time": started, "end_time": time.time(),
+                        "duration": time.time() - started, "error": err}, ensure_ascii=False) + "\n")
+            if err is not None:
+                raise RuntimeError(f"AVDiag pre-diagnosis {call['name']} failed: {err}")
+            results.append({"name": call["name"], "arguments": call["arguments"], "text": text})
+        return {"results": results}
+
+    def _mark_ready(session: dict) -> None:
+        """Queue a session for its first Planner turn, running the M3 pre-diagnosis first if enabled."""
+        if not PREDIAG or session.get("avdiag_prediag_state") or not session.get("video_path"):
+            ready_sessions.add(session["i"])
+            return
+        key = os.path.realpath(session["video_path"])
+        with prediag_lock:
+            fut = prediag_cache.get(key)
+            shared = fut is not None
+            if fut is None:
+                fut = tool_pool.submit(_prediag_task, session["item"])
+                prediag_cache[key] = fut
+        session["avdiag_prediag_state"] = "pending"
+        session["avdiag_prediag_shared"] = shared
+        if fut.done():
+            _apply_prediag(session, fut)
+            return
+        prediag_fut2sess.setdefault(fut, []).append(session)
+        all_futures.add(fut)
+
+    def _apply_prediag(session: dict, fut) -> None:
+        from utils.avdiag import prediag_messages
+        _ensure_initial_history(session)
+        try:
+            out = fut.result()
+            session["chat_history"].extend(prediag_messages(out["results"]))
+            session["avdiag_prediag_state"] = "done"
+            session["avdiag_blind_done"] = True   # M2-hard: neutral blind evidence already collected
+        except Exception as exc:
+            print(f"[avdiag] session {session['i']} pre-diagnosis failed: {exc}")
+            session["avdiag_prediag_state"] = "failed"
+            session["avdiag_prediag_error"] = str(exc)
+            session["stop_all"] = True          # never silently answer without the diagnosis
+            _maybe_finalize_session(session)
+            return
+        ready_sessions.add(session["i"])
 
     def _maybe_finalize_session(session: dict) -> bool:
         if session.get("finalized"):
@@ -855,7 +950,7 @@ def main():
             else:
                 session["imgs"] = session.get("imgs") or []
                 _ensure_initial_history(session)
-                ready_sessions.add(idx)
+                _mark_ready(session)
 
         BASE_ALLOWED = {"segment_observer", "stitched_observer", "scan_observer", "finish"}
         # AVDiag M1: expose the blind-listening tool only when the tool config registers it
@@ -930,7 +1025,13 @@ def main():
                     _maybe_finalize_session(session)
                 else:
                     _ensure_initial_history(session)
-                    ready_sessions.add(session["i"])
+                    _mark_ready(session)
+                continue
+
+            if fut in prediag_fut2sess:
+                for session in prediag_fut2sess.pop(fut):
+                    if not session.get("finalized"):
+                        _apply_prediag(session, fut)
                 continue
 
             if fut in chat_fut2sess:
@@ -973,6 +1074,10 @@ def main():
                         "turn": session["turn_cnt"],
                         "diagnosis": extract_diagnosis(output_message.content or ""),
                     })
+                    if session.get("avdiag_prediag_state") == "done" and "avdiag_prediag_judgment" not in session:
+                        # AVDiag M3: the Planner's consistency judgment, from its first turn after the pre-diagnosis.
+                        from utils.avdiag import parse_prediag_judgment
+                        session["avdiag_prediag_judgment"] = parse_prediag_judgment(output_message.content or "")
 
                 tool_specs = []
                 if tool_calls:
@@ -992,7 +1097,10 @@ def main():
                     for parsed, tool_call_json in tool_specs:
                         tool_name = (parsed.get("name") if isinstance(parsed, dict) else None) \
                                     or tool_call_json.get("function", {}).get("name")
-                        from utils.avdiag import guard_message, BLIND_TOOL, finish_guard_message, prepare_blind_call
+                        from utils.avdiag import guard_message, BLIND_TOOL, finish_guard_message, prepare_blind_call, VISUAL_ONLY_ARG
+                        if isinstance(parsed, dict) and isinstance(parsed.get("arguments"), dict):
+                            # AVDiag M3: the visual-only switch is internal; the Planner can never turn audio off.
+                            parsed["arguments"].pop(VISUAL_ONLY_ARG, None)
                         rejection = guard_message(
                             tool_name, (parsed.get("arguments") if isinstance(parsed, dict) else None) or {},
                             session["item"]["question"], session.get("avdiag_blind_done", False))

@@ -317,12 +317,20 @@ class BaseVideoObserver(ToolBase):
                 })
         return items
 
-    def _build_messages(self, user_content: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Build API messages with the tool-level system prompt."""
+    def _build_messages(self, user_content: List[Dict[str, Any]], audio: bool = True) -> List[Dict[str, Any]]:
+        """Build API messages with the tool-level system prompt.
+
+        audio=False (AVDiag M3 visual-only pre-diagnosis) keeps the tool's own visual system prompt.
+        """
         sys_prompt = getattr(self, "system_prompt", "You are a helpful visual analysis assistant.")
         from utils.qa_audio import audio_policy, AUDIO_SYSTEM_PROMPT
-        if audio_policy():
+        if audio and audio_policy():
             sys_prompt = AUDIO_SYSTEM_PROMPT
+            from utils.avdiag import source_tags_enabled
+            if source_tags_enabled():
+                # AVDiag M4: tag each audio statement [heard] / [inferred-from-visual].
+                from utils.qa_audio import AUDIO_SYSTEM_PROMPT_SOURCE_TAGS
+                sys_prompt = AUDIO_SYSTEM_PROMPT_SOURCE_TAGS
         return [
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": user_content},
@@ -378,6 +386,7 @@ class BaseVideoObserver(ToolBase):
         messages: List[Dict[str, Any]],
         *,
         response_format: Optional[Dict[str, Any]] = None,
+        extra_body: Optional[Dict[str, Any]] = None,
     ):
         """Make the OpenAI-compatible Chat Completions request."""
         kwargs: Dict[str, Any] = {
@@ -393,6 +402,8 @@ class BaseVideoObserver(ToolBase):
 
         if 'qwen' in model_name:
             kwargs["extra_body"] = {"enable_thinking": False}
+        if extra_body:
+            kwargs["extra_body"] = {**kwargs.get("extra_body", {}), **extra_body}
         return client.chat.completions.create(**kwargs)
 
     def _extract_text_from_response(self, resp) -> str:
@@ -469,8 +480,13 @@ class BaseVideoObserver(ToolBase):
         *,
         subject_registry: bool = False,
         video_path: Optional[str] = None,
+        audio: bool = True,
     ) -> List[Dict[str, Any]]:
-        """Call the configured multimodal backend for each frame group."""
+        """Call the configured multimodal backend for each frame group.
+
+        audio=False (AVDiag M3 pre-diagnosis only): frames without audio even under the raw-audio policy;
+        the request is marked so utils.qa_runtime expects a visual_qa audit with zero audio samples.
+        """
         backend_type = (self.mllm_backend.get("type") if self.mllm_backend else None) or "api"
         use_subject_registry = bool(subject_registry)
 
@@ -502,7 +518,7 @@ class BaseVideoObserver(ToolBase):
                     extra_user_prompt=SUBJECT_REGISTRY_JSON_PROMPT if use_subject_registry else None,
                 )
                 from utils.qa_audio import audio_policy, audio_parts, contract_failure
-                if audio_policy():
+                if audio and audio_policy():
                     try:
                         if not video_path or not group_intervals:
                             raise ValueError('Audio QA requires the source video and exact tool intervals')
@@ -513,7 +529,7 @@ class BaseVideoObserver(ToolBase):
                     except Exception as exc:
                         contract_failure(str(exc))
                         raise
-                messages = self._build_messages(user_content)
+                messages = self._build_messages(user_content, audio=audio)
 
                 try:
                     resp = self._call_with_backoff(
@@ -522,6 +538,7 @@ class BaseVideoObserver(ToolBase):
                         model_name,
                         messages,
                         response_format={"type": "json_object"} if use_subject_registry else None,
+                        extra_body=None if audio else {"avdiag_visual_only": True},
                     )
                 except Exception as e:
                     print(f"Group {idx} observer call failed: {str(e)}")

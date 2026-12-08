@@ -276,3 +276,94 @@ def test_v6_free_listening(tmp_path, monkeypatch):
     assert not r["options_injected"] and r["arguments"] is None                       # nothing injected
     assert avdiag.prepare_blind_call("audio_observer", {"query": "q", "candidates": ["a", "b"]}, MATCH_Q)["verification"]
     assert avdiag.finish_guard_message("finish", MATCH_Q, False, False, 3)            # match verification kept
+
+
+# ---- AVDiag M4 (source tags) and M3 (pre-diagnosis), 2026-12-08 --------------------------------
+
+def test_m3_m4_inert_by_default(tmp_path, monkeypatch):
+    monkeypatch.delenv("LENSWALK_QA_PROFILE", raising=False)
+    assert avdiag.system_prompt_addendum() == ""
+    _profile(tmp_path, monkeypatch, {"enabled": True, "rules": "v2"})      # V6-style block: unchanged
+    assert avdiag.system_prompt_addendum() == ""
+    assert not avdiag.source_tags_enabled() and not avdiag.prediag_enabled()
+
+
+def test_m3_m4_addendum(tmp_path, monkeypatch):
+    _profile(tmp_path, monkeypatch, {"enabled": True, "source_tags": True})
+    add = avdiag.system_prompt_addendum()
+    assert "[inferred-from-visual]" in add and "Pre-diagnosis" not in add
+    _profile(tmp_path, monkeypatch, {"enabled": True, "source_tags": True, "pre_diagnosis": True})
+    add = avdiag.system_prompt_addendum()
+    assert "Audio Source Tags" in add and "Pre-diagnosis: consistent|conflict|unknown" in add
+
+
+def test_m4_observer_prompt(tmp_path, monkeypatch):
+    from vcs.function.base_observer import BaseVideoObserver
+    from utils.qa_audio import AUDIO_SYSTEM_PROMPT, AUDIO_SYSTEM_PROMPT_SOURCE_TAGS
+    obs = SimpleNamespace(system_prompt="VISUAL")
+    build = BaseVideoObserver._build_messages
+    _profile(tmp_path, monkeypatch, {"enabled": True, "rules": "v2"})
+    assert build(obs, [])[0]["content"] == AUDIO_SYSTEM_PROMPT
+    _profile(tmp_path, monkeypatch, {"enabled": True, "source_tags": True})
+    assert build(obs, [])[0]["content"] == AUDIO_SYSTEM_PROMPT_SOURCE_TAGS
+    assert build(obs, [], audio=False)[0]["content"] == "VISUAL"            # M3 visual-only call
+    assert AUDIO_SYSTEM_PROMPT_SOURCE_TAGS.startswith(AUDIO_SYSTEM_PROMPT)
+
+
+def test_count_source_tags():
+    t = "[audio] [heard] piano (high). [audio] [Inferred-from-visual] key clicks. [heard] hum"
+    assert avdiag.count_source_tags(t) == {"heard": 2, "inferred_from_visual": 1}
+
+
+def test_prediag_calls_and_messages():
+    calls = avdiag.prediag_calls(9.5)
+    assert [c["name"] for c in calls] == ["audio_observer", "segment_observer"]
+    assert all(c["arguments"]["interval"] == {"start_sec": 0.0, "end_sec": 9.5} for c in calls)
+    assert calls[1]["arguments"][avdiag.VISUAL_ONLY_ARG] is True
+    opts = parse_options(AUDIO_Q)
+    assert not named_classes(avdiag.PREDIAG_AUDIO_QUERY + avdiag.PREDIAG_VISUAL_QUERY, opts)   # neutral
+    msgs = avdiag.prediag_messages([{**c, "text": f"obs{i}"} for i, c in enumerate(calls)])
+    assert [m["role"] for m in msgs] == ["assistant", "tool", "tool", "user"]
+    ids = [c["id"] for c in msgs[0]["tool_calls"]]
+    assert ids == [msgs[1]["tool_call_id"], msgs[2]["tool_call_id"]]
+    assert avdiag.VISUAL_ONLY_ARG not in msgs[0]["tool_calls"][1]["function"]["arguments"]
+    assert msgs[1]["content"].startswith("[pre-diagnosis (A) blind listening") and msgs[2]["content"].endswith("obs1")
+
+
+def test_parse_prediag_judgment():
+    assert avdiag.parse_prediag_judgment("THINK ... Pre-diagnosis: Conflict. so") == "conflict"
+    assert avdiag.parse_prediag_judgment("**Pre-diagnosis:** consistent") == "consistent"
+    assert avdiag.parse_prediag_judgment("prediagnosis = unknown") == "unknown"
+    assert avdiag.parse_prediag_judgment("no judgment here") is None
+
+
+def test_runtime_visual_only_contract(tmp_path, monkeypatch):
+    from utils.qa_runtime import build_qa_client
+    _profile(tmp_path, monkeypatch, None)
+    sent, replies = [], []
+
+    class Resp:
+        def __init__(self, audit):
+            self.audit = audit
+
+        def model_dump(self, mode=None):
+            return {"choices": [], "input_audit": self.audit}
+
+    def create(**req):
+        sent.append(req)
+        return replies.pop(0)
+
+    client = build_qa_client(lambda **kw: SimpleNamespace(base_url="http://x", chat=SimpleNamespace(
+        completions=SimpleNamespace(create=create))), role="observer", api_key="EMPTY", base_url="http://x")
+    ok = {"mode": "visual_qa", "images": 8, "audio_samples": 0}
+    replies.append(Resp(ok))
+    client.chat.completions.create(model="MiniCPM-o-4_5", messages=[], extra_body={"avdiag_visual_only": True})
+    assert sent[-1]["extra_body"] == {"audio_qa": False}                   # marker never reaches the server
+    for bad in ({**ok, "audio_samples": 16000}, {**ok, "mode": "audio_visual_qa"}, {**ok, "images": 0}):
+        replies.append(Resp(bad))
+        with pytest.raises(ValueError):
+            client.chat.completions.create(model="MiniCPM-o-4_5", messages=[], extra_body={"avdiag_visual_only": True})
+    # Without the marker the audio contract is unchanged.
+    replies.append(Resp({"mode": "visual_qa", "images": 8, "audio_samples": 0}))
+    with pytest.raises(ValueError):
+        client.chat.completions.create(model="MiniCPM-o-4_5", messages=[])

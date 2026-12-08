@@ -125,6 +125,8 @@ class SingleSegmentObserver(BaseVideoObserver):
             meta=meta,
             subject_registry=use_subject_registry,
             video_path=params["video_path"],
+            # AVDiag M3: internal visual-only pre-diagnosis call (never set by the Planner).
+            audio=not params.get("avdiag_visual_only", False),
         )
 
         observations = [Observation(**res) for res in mllm_results]

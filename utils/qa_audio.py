@@ -17,6 +17,14 @@ the timestamp bins attached to images. State uncertainty when evidence is weak.
 Follow the requested JSON schema, including observation and subject_registry.
 """
 
+# AVDiag M4 (source tags, opt-in via experiment.avdiag.source_tags): replaces AUDIO_SYSTEM_PROMPT for
+# the audio-visual observers; selected in vcs/function/base_observer.py.
+AUDIO_SYSTEM_PROMPT_SOURCE_TAGS = AUDIO_SYSTEM_PROMPT + """Tag EVERY [audio] statement with its source:
+[heard] if you actually hear it in the supplied audio clips (add a confidence: high/medium/low);
+[inferred-from-visual] if you only expect that sound from what is visible but cannot clearly hear it.
+If a visible object or action that would make a sound is not audible, say so explicitly.
+"""
+
 # AVDiag M1 (blind listening): used only by vcs/function/audio_observer.py.
 AUDIO_ONLY_SYSTEM_PROMPT = """You are an audio evidence observer answering the user's query.
 You receive ONLY original audio clips and NO visual information. Never guess what the scene looks like.

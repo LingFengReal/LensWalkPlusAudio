@@ -250,3 +250,117 @@ AVDIAG_DIAGNOSTIC_RULES_V2_FREE = AVDIAG_DIAGNOSTIC_RULES_V2.replace(_RULE2_V2, 
 def avdiag_reason_prompt_v2_free() -> str:
     from vcs.prompts import VCS_REASON_PROMPT
     return VCS_REASON_PROMPT + AVDIAG_DIAGNOSTIC_RULES_V2_FREE
+
+
+# ---------------------------------------------------------------------------------------------
+# AVDiag M4 (2026-12-08): source tags on audio-visual observations. Opt-in via profile
+#     experiment.avdiag.source_tags = true
+# Observer side: AUDIO_SYSTEM_PROMPT_SOURCE_TAGS (utils/qa_audio.py) replaces AUDIO_SYSTEM_PROMPT for
+# scan/segment/stitched observers. Planner side: SOURCE_TAG_RULES is appended to the system prompt.
+# ---------------------------------------------------------------------------------------------
+
+HEARD_TAG = "[heard]"
+INFERRED_TAG = "[inferred-from-visual]"
+
+SOURCE_TAG_RULES = '''
+### Audio Source Tags
+Every audio statement from the visual observers (scan/segment/stitched) is tagged by its source: [heard] means the observer actually heard it in the audio clip; [inferred-from-visual] means it only expects that sound from what is visible. An [inferred-from-visual] statement is NOT audio evidence: never use it to decide an audio question or to conclude that the audio and video align. Treat untagged audio statements as unverified. If a sound matters for your answer and is only [inferred-from-visual], verify it by listening.
+'''
+
+
+def source_tags_enabled() -> bool:
+    policy = avdiag_policy()
+    return bool(policy and policy.get("source_tags"))
+
+
+def count_source_tags(text: str) -> Dict[str, int]:
+    t = (text or "").lower()
+    return {"heard": t.count(HEARD_TAG), "inferred_from_visual": t.count(INFERRED_TAG)}
+
+
+# ---------------------------------------------------------------------------------------------
+# AVDiag M3 (2026-12-08): diagnose first, then answer. Opt-in via profile
+#     experiment.avdiag.pre_diagnosis = true
+# Before the Planner's first turn, the infer loop runs two neutral observations of the whole clip
+# (blind listening + visual-only description WITHOUT audio), inserts them as tool results, and asks the
+# Planner to judge audio-visual consistency first. The observations are cached per video, so the three
+# questions of one MMA-Bench group start from the same evidence.
+# ---------------------------------------------------------------------------------------------
+
+PREDIAG_AUDIO_QUERY = (
+    "Describe every distinct sound you hear in this clip: its time window, acoustic properties "
+    "(timbre, pitch, rhythm, onsets) and up to 3 candidate sources with a confidence (high/medium/low). "
+    "If nothing clear is audible, say so."
+)
+PREDIAG_VISUAL_QUERY = (
+    "Describe the visible people, animals and objects that could produce sound, and what they are doing "
+    "over time. Do not describe, guess or mention any sound; you are given no audio."
+)
+PREDIAG_JUDGMENT_RE = re.compile(r"pre-?diagnosis\s*[:=]\s*\**\s*(consistent|conflict|unknown)", re.I)
+
+PREDIAG_RULES = '''
+### Pre-diagnosis (done automatically before your first turn)
+Two independent observations of the whole clip are already in the conversation: (A) `audio_observer` heard the audio with no frames; (B) `segment_observer` saw the frames with NO audio. In your first THINK step, compare them and write one line `Pre-diagnosis: consistent|conflict|unknown`:
+- consistent: the main sounds in (A) are what the visible sources in (B) would plausibly make;
+- conflict: (A) contains clear sound sources that nothing visible in (B) could make, and the sounds the visible sources would make are absent from (A);
+- unknown: anything else (e.g. silence, an unclear blind description, off-screen sources that could plausibly be present).
+A difference in wording alone is not a conflict. Then:
+- conflict: answer an audio question from audio evidence only, a visual question from visual evidence only, and an alignment question "no";
+- consistent: an alignment question is "yes"; for an audio question you may use the visible sources to choose between the blind listener's candidates;
+- unknown: gather more evidence with the tools, following the rules above, before answering.
+'''
+
+
+def prediag_enabled() -> bool:
+    policy = avdiag_policy()
+    return bool(policy and policy.get("pre_diagnosis"))
+
+
+def prediag_calls(duration: float) -> List[Dict[str, Any]]:
+    """The two neutral whole-clip observations (tool-call dicts for ToolDispatcher.call_tool)."""
+    interval = {"start_sec": 0.0, "end_sec": float(duration)}
+    return [
+        {"name": BLIND_TOOL, "arguments": {"interval": dict(interval), "query": PREDIAG_AUDIO_QUERY}},
+        {"name": "segment_observer", "arguments": {"interval": dict(interval), "query": PREDIAG_VISUAL_QUERY,
+                                                   VISUAL_ONLY_ARG: True}},
+    ]
+
+
+# Internal argument: a segment_observer call made by M3 that must carry NO audio. Never accepted from
+# the Planner (stripped in the infer loop).
+VISUAL_ONLY_ARG = "avdiag_visual_only"
+
+
+def prediag_messages(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Synthetic assistant tool-call turn + tool results + the judgment request.
+
+    ``results``: [{"name", "arguments", "text"}] in the order of ``prediag_calls``.
+    """
+    calls, tools = [], []
+    for i, r in enumerate(results):
+        call_id = f"avdiag_prediag_{i}"
+        args = {k: v for k, v in r["arguments"].items() if k != VISUAL_ONLY_ARG}
+        calls.append({"id": call_id, "type": "function",
+                      "function": {"name": r["name"], "arguments": json.dumps(args, ensure_ascii=False)}})
+        label = "(A) blind listening, audio only" if r["name"] == BLIND_TOOL else "(B) visual only, no audio"
+        tools.append({"tool_call_id": call_id, "role": "tool", "name": r["name"],
+                      "content": f"[pre-diagnosis {label}] {r['text']}"})
+    user = {"role": "user", "content": (
+        "The two pre-diagnosis observations above were made automatically. Compare them and state "
+        "`Pre-diagnosis: consistent|conflict|unknown` in your THINK step, then continue as the protocol says.")}
+    return [{"role": "assistant", "content": "", "tool_calls": calls}] + tools + [user]
+
+
+def parse_prediag_judgment(text: str) -> Optional[str]:
+    m = PREDIAG_JUDGMENT_RE.search(text or "")
+    return m.group(1).lower() if m else None
+
+
+def system_prompt_addendum() -> str:
+    """Planner rules appended after the (formatted) system prompt for M4 / M3."""
+    out = ""
+    if source_tags_enabled():
+        out += SOURCE_TAG_RULES
+    if prediag_enabled():
+        out += PREDIAG_RULES
+    return out
