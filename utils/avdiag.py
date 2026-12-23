@@ -69,7 +69,7 @@ def guard_message(tool_name: str, arguments: Dict[str, Any], question: str, blin
     name a candidate class from the question's option list.
     """
     policy = avdiag_policy()
-    if not policy or not policy.get("query_guard") or blind_done:
+    if not policy or not policy.get("query_guard") or blind_done or policy.get("rules") == GENERIC_RULES:
         return None
     if (tool_name or "").lower() == "finish" or question_kind(question) != "audio":
         return None
@@ -197,10 +197,11 @@ def prepare_blind_call(tool_name: str, arguments: Dict[str, Any], question: str)
     """
     result = {"arguments": None, "options_injected": False, "verification": False}
     policy = avdiag_policy()
-    if not policy or policy.get("rules") != "v2" or (tool_name or "").lower() != BLIND_TOOL:
+    if not policy or policy.get("rules") not in ("v2", GENERIC_RULES) or (tool_name or "").lower() != BLIND_TOOL:
         return result
     args = dict(arguments or {})
-    if policy.get("blind_options") and question_kind(question) == "audio" and parse_options(question):
+    if (policy.get("rules") == "v2" and policy.get("blind_options") and question_kind(question) == "audio"
+            and parse_options(question)):
         args["candidates"] = parse_options(question)
         result.update(arguments=args, options_injected=True)
         return result
@@ -282,7 +283,7 @@ def count_source_tags(text: str) -> Dict[str, int]:
 # AVDiag M3 (2026-12-08): diagnose first, then answer. Opt-in via profile
 #     experiment.avdiag.pre_diagnosis = true
 # Before the Planner's first turn, the infer loop runs two neutral observations of the whole clip
-# (blind listening + visual-only description WITHOUT audio), inserts them as tool results, and asks the
+# (blind listening + visual-only description WITHOUT audio), appends them to the question text, and asks the
 # Planner to judge audio-visual consistency first. The observations are cached per video, so the three
 # questions of one MMA-Bench group start from the same evidence.
 # ---------------------------------------------------------------------------------------------
@@ -300,7 +301,7 @@ PREDIAG_JUDGMENT_RE = re.compile(r"pre-?diagnosis\s*[:=]\s*\**\s*(consistent|con
 
 PREDIAG_RULES = '''
 ### Pre-diagnosis (done automatically before your first turn)
-Two independent observations of the whole clip are already in the conversation: (A) `audio_observer` heard the audio with no frames; (B) `segment_observer` saw the frames with NO audio. In your first THINK step, compare them and write one line `Pre-diagnosis: consistent|conflict|unknown`:
+Two independent observations of the whole clip are appended to the question, under 'Pre-diagnosis evidence': (A) `audio_observer` heard the audio with no frames; (B) `segment_observer` saw the frames with NO audio. In your first THINK step, compare them and write one line `Pre-diagnosis: consistent|conflict|unknown`:
 - consistent: the main sounds in (A) are what the visible sources in (B) would plausibly make;
 - conflict: (A) contains clear sound sources that nothing visible in (B) could make, and the sounds the visible sources would make are absent from (A);
 - unknown: anything else (e.g. silence, an unclear blind description, off-screen sources that could plausibly be present).
@@ -316,11 +317,15 @@ def prediag_enabled() -> bool:
     return bool(policy and policy.get("pre_diagnosis"))
 
 
-def prediag_calls(duration: float) -> List[Dict[str, Any]]:
-    """The two neutral whole-clip observations (tool-call dicts for ToolDispatcher.call_tool)."""
+def prediag_calls(duration: float, generic: Optional[bool] = None) -> List[Dict[str, Any]]:
+    """The two neutral whole-clip observations (tool-call dicts for ToolDispatcher.call_tool).
+    generic_v1 uses PREDIAG_AUDIO_QUERY_GENERIC (P1, 2026-12-23); the legacy query is unchanged."""
+    if generic is None:
+        generic = generic_enabled()
     interval = {"start_sec": 0.0, "end_sec": float(duration)}
+    query = PREDIAG_AUDIO_QUERY_GENERIC if generic else PREDIAG_AUDIO_QUERY
     return [
-        {"name": BLIND_TOOL, "arguments": {"interval": dict(interval), "query": PREDIAG_AUDIO_QUERY}},
+        {"name": BLIND_TOOL, "arguments": {"interval": dict(interval), "query": query}},
         {"name": "segment_observer", "arguments": {"interval": dict(interval), "query": PREDIAG_VISUAL_QUERY,
                                                    VISUAL_ONLY_ARG: True}},
     ]
@@ -331,24 +336,65 @@ def prediag_calls(duration: float) -> List[Dict[str, Any]]:
 VISUAL_ONLY_ARG = "avdiag_visual_only"
 
 
-def prediag_messages(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Synthetic assistant tool-call turn + tool results + the judgment request.
+PREDIAG_KIND_HINTS = {
+    "audio": ("This is an AUDIO question: the answer is the class of the SOUND. (A) is the primary evidence; "
+              "if the pre-diagnosis is conflict, ignore what is visible in (B)."),
+    "visual": ("This is a VISUAL question: the answer is the class of what is SEEN. (B) is the primary evidence; "
+               "if the pre-diagnosis is conflict, ignore what is heard in (A)."),
+    "match": ("This is an ALIGNMENT question: conflict means \"no\", consistent means \"yes\", unknown means "
+              "gather more evidence first."),
+}
 
+
+def prediag_text(results: List[Dict[str, Any]], question: str = "", generic: Optional[bool] = None,
+                 judge: Optional[Dict[str, Any]] = None) -> str:
+    """The pre-diagnosis evidence block appended to the first user message (2026-12-13 fix).
+
+    The first version inserted a synthetic assistant tool-call turn with EMPTY content; the Planner imitated
+    it (61% of V8 Planner turns had empty content, no THINK) and the blind result biased visual questions.
+    Now both observations are plain user-side text, the question kind is restated, and the Planner is
+    asked to write its THINK and judgment explicitly.
     ``results``: [{"name", "arguments", "text"}] in the order of ``prediag_calls``.
+    ``generic`` (default: the profile uses ``rules: generic_v1``): no question-kind hint; the Planner first
+    states which evidence the question needs (the question text is never parsed).
     """
-    calls, tools = [], []
-    for i, r in enumerate(results):
-        call_id = f"avdiag_prediag_{i}"
-        args = {k: v for k, v in r["arguments"].items() if k != VISUAL_ONLY_ARG}
-        calls.append({"id": call_id, "type": "function",
-                      "function": {"name": r["name"], "arguments": json.dumps(args, ensure_ascii=False)}})
+    if generic is None:
+        generic = generic_enabled()
+    lines = ["", "--- Pre-diagnosis evidence (collected automatically for the whole clip; not written by you) ---"]
+    for r in results:
         label = "(A) blind listening, audio only" if r["name"] == BLIND_TOOL else "(B) visual only, no audio"
-        tools.append({"tool_call_id": call_id, "role": "tool", "name": r["name"],
-                      "content": f"[pre-diagnosis {label}] {r['text']}"})
-    user = {"role": "user", "content": (
-        "The two pre-diagnosis observations above were made automatically. Compare them and state "
-        "`Pre-diagnosis: consistent|conflict|unknown` in your THINK step, then continue as the protocol says.")}
-    return [{"role": "assistant", "content": "", "tool_calls": calls}] + tools + [user]
+        lines.append(f"[{label}] {str(r.get('text') or '').strip()}")
+    if generic and judge is not None:
+        # P2 (2026-12-23): judged by a separate question-free call, one judgment per clip.
+        lines.append(f"[Pre-diagnosis, judged automatically from (A) and (B) alone, without the question] "
+                     f"{judge.get('judgment') or 'unknown'}. Reason: {str(judge.get('reason') or '').strip()}")
+    lines.append("---")
+    if generic:
+        lines.append(PREDIAG_GENERIC_REQUEST_JUDGED if judge is not None else PREDIAG_GENERIC_REQUEST)
+        return "\n".join(lines)
+    kind = question_kind(question)
+    if kind in PREDIAG_KIND_HINTS:
+        lines.append(PREDIAG_KIND_HINTS[kind])
+    lines.append("Start your reply with a written THINK step that compares (A) and (B) and contains one line "
+                 "`Pre-diagnosis: consistent|conflict|unknown`; then continue as the protocol says "
+                 "(call a tool or finish). Never reply with empty content.")
+    return "\n".join(lines)
+
+
+def append_prediag(chat_history: List[Dict[str, Any]], results: List[Dict[str, Any]], question: str = "",
+                   generic: Optional[bool] = None, judge: Optional[Dict[str, Any]] = None) -> None:
+    """Append the pre-diagnosis block to the LAST user message of ``chat_history`` (in place)."""
+    text = prediag_text(results, question, generic, judge)
+    for msg in reversed(chat_history):
+        if msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            content.append({"type": "text", "text": text})
+        else:
+            msg["content"] = f"{content or ''}\n{text}"
+        return
+    chat_history.append({"role": "user", "content": text.lstrip()})
 
 
 def parse_prediag_judgment(text: str) -> Optional[str]:
@@ -362,5 +408,219 @@ def system_prompt_addendum() -> str:
     if source_tags_enabled():
         out += SOURCE_TAG_RULES
     if prediag_enabled():
-        out += PREDIAG_RULES
+        out += PREDIAG_RULES_GENERIC_JUDGED if generic_enabled() else PREDIAG_RULES
     return out
+
+
+# ---------------------------------------------------------------------------------------------
+# AVDiag generic_v1 (2026-12-14): dataset-independent evidence protocol. Opt-in via profile
+#     experiment.avdiag = {"enabled": true, "rules": "generic_v1", "finish_guard": true, "pre_diagnosis": <bool>}
+# with system_prompt_ref="VCS_REASON_PROMPT_AVDIAG_GENERIC_V1" and tool_configs/vcs_av_generic_v1.yaml.
+# See docs/AVDIAG_GENERALIZATION_PLAN.md. Nothing here reads the question text: the Planner states which
+# evidence a question needs (`Evidence needed:` line, logged only) and what its answer rests on
+# (`finish.evidence_basis`); program checks use only that declaration and the evidence actually collected.
+# The legacy rules above (v1 / v2 / v2_free, question_kind, parse_options) are kept unchanged for V1-V8.
+# Dev tuning round 1 (2026-12-22): rule 0 asked for the `Evidence needed:` line "in your first THINK step";
+# on MMA pilot150 the Planner then skipped THINK in 126/150 first turns (declared 7/150). Rule 0 now requires
+# written text before every tool call and puts the line at the start of the first reply; rule 6 asks for a
+# short THINK before finish. The round-0 text is in the G1 run snapshot of 20261214_055809_gp41.
+# ---------------------------------------------------------------------------------------------
+
+GENERIC_RULES = "generic_v1"
+EVIDENCE_LABELS = ("heard", "seen", "relation", "heard+seen", "neither")
+EVIDENCE_BASIS_ARG = "evidence_basis"
+_EVIDENCE_PATTERN = r"(heard\s*\+\s*seen|heard|seen|relation|neither)"
+EVIDENCE_NEEDED_RE = re.compile(r"evidence[ _-]needed\s*[:=]\s*[*`\s]*" + _EVIDENCE_PATTERN, re.I)
+NEEDS_BLIND = {"heard", "relation", "heard+seen"}
+
+# No literal braces: _resolve_prompt applies str.format(max_calls=...).
+AVDIAG_GENERIC_RULES_V1 = '''
+### Audio-Visual Evidence Protocol
+A video's soundtrack may not match its visuals: it can be dubbed, replaced, edited, or come from sources outside the frame. Observers that see frames and hear the audio together may report the sound the scene suggests instead of what is actually audible. Until you have checked them separately, treat what is heard and what is seen as independent evidence. You have two kinds of audio evidence and neither is authoritative:
+- `audio_observer` (blind listener) hears the original audio with no frames, so the scene cannot bias it; without visual context, however, it often mislabels ordinary sounds. Treat its free-form labels as hypotheses.
+- The visual observers see frames and hear the same audio. They relate sounds to visible sources well, but may describe the sound a scene suggests rather than the sound that is heard.
+
+0.  **Decide what evidence the question needs.** Every reply must contain your written THINK text before any tool call; never send a tool call with empty text. Your first reply starts with the line `Evidence needed: heard|seen|relation|heard+seen|neither`, followed by one sentence saying why, then the rest of your THINK step:
+    - heard: the answer depends on what can be heard (which sounds occur, whether something makes a sound, what is said or played);
+    - seen: the answer depends on what can be seen;
+    - relation: the answer depends on how the sound and the visuals relate (whether they belong together, whether a sound comes from something visible, whether they are in sync);
+    - heard+seen: the answer needs both, each established on its own (e.g. describing both the scene and the sounds);
+    - neither: an ordinary video question that does not depend on the soundtrack.
+    Decide from what the question asks, not from how it is worded.
+1.  **Neutral Queries**: Before you have blind-listening evidence, never put your own guess about a sound into an observer query. Ask open questions, e.g. "Describe the sound sources you hear and their acoustic properties."
+2.  **What Is Heard** (heard, heard+seen, and the sound side of relation): support it with `audio_observer`. Start with an open description. If more than one sound source is plausible, in particular the sound the visible source would make versus a different sound an observer reported, run one closed-set check: call `audio_observer` with `candidates` listing all competing sources. Visual evidence alone can never show that a sound is present or absent.
+3.  **What Is Seen**: decide it from visual evidence. Hearing a sound never shows that its source is visible.
+4.  **Relation**: describe the sound with `audio_observer` and the visible sound sources with a visual observer, then compare the two yourself; do not ask an observer to judge the relation for you. Before you finish, run one closed-set check: `candidates` = the sound the visible source would make AND every different sound source reported by any observer. Conclude that the sound does not belong to the visuals only if the visible source's sound is rated inconsistent and a different candidate (or "none of these") fits better. A difference in wording between two descriptions is not by itself evidence of a mismatch.
+5.  **Neither**: observe as usual; spend calls on the audio only if an observation shows that it matters.
+6.  **Finish**: write a short THINK that summarizes the evidence, then set `evidence_basis` to the kind of evidence your answer actually rests on (one of the labels in rule 0), and give the answer in the format the question asks for.
+'''
+
+PREDIAG_RULES_GENERIC = '''
+### Pre-diagnosis (done automatically before your first turn)
+Two independent observations of the whole clip are appended to the question, under 'Pre-diagnosis evidence': (A) `audio_observer` heard the audio with no frames; (B) `segment_observer` saw the frames with NO audio. In your first reply, after the `Evidence needed:` line, compare them and write one line `Pre-diagnosis: consistent|conflict|unknown`:
+- consistent: the main sounds in (A) are what the visible sources in (B) would plausibly make;
+- conflict: (A) contains clear sound sources that nothing visible in (B) could make, and the sounds the visible sources would make are absent from (A);
+- unknown: anything else (e.g. silence, an unclear blind description, off-screen sources that could plausibly be present).
+A difference in wording alone is not a conflict. Then:
+- conflict: base conclusions about what is heard on (A) and further blind listening only, and conclusions about what is seen on (B) and further visual observation only; for a relation, confirm the mismatch with the closed-set check before you finish;
+- consistent: you may use the visible sources to choose between the blind listener's candidates;
+- unknown: gather more evidence with the tools, following the rules above.
+If the question needs neither kind of audio evidence, the pre-diagnosis does not change how you observe.
+'''
+
+PREDIAG_GENERIC_REQUEST = (
+    "Start your reply with a written THINK step that first states `Evidence needed: "
+    "heard|seen|relation|heard+seen|neither` for the question, then compares (A) and (B) and contains one line "
+    "`Pre-diagnosis: consistent|conflict|unknown`; then continue as the protocol says (call a tool or finish). "
+    "Never reply with empty content."
+)
+
+
+
+# ---- Pre-diagnosis judge, separated from the question (P2) with stricter criteria (P3), 2026-12-23 --------
+# On AVHBench dev the in-question judgment called 94/198 ORIGINAL questions "conflict" (swapped: 83/91);
+# 21/56 original videos got different judgments for different questions of the same clip. The judge below
+# sees only (A) and (B), never the question, so one judgment per clip. Evaluated offline first
+# (MultiTest/bench_common/prediag_replay.py) before it is wired into the loop.
+
+PREDIAG_JUDGE_SYSTEM = (
+    "You compare two independent observations of the same video clip and judge whether its soundtrack "
+    "plausibly belongs to its visuals. You are not told any question about the clip; do not guess one."
+)
+
+# V0: the criteria of PREDIAG_RULES_GENERIC unchanged (isolates the effect of removing the question).
+PREDIAG_JUDGE_CRITERIA_V0 = """- consistent: the main sounds in (A) are what the visible sources in (B) would plausibly make;
+- conflict: (A) contains clear sound sources that nothing visible in (B) could make, and the sounds the visible sources would make are absent from (A);
+- unknown: anything else (e.g. silence, an unclear blind description, off-screen sources that could plausibly be present).
+A difference in wording alone is not a conflict."""
+
+# V1 (P3): the blind listener is a noisy witness; conflict needs acoustic incompatibility, default unknown.
+PREDIAG_JUDGE_CRITERIA_V1 = """How to read (A): the blind listener hears the audio with no frames. It often names the wrong source for an ordinary sound, typically another source with similar acoustics (one engine, motor or machine for another; one kind of voice, call or cry for another; one instrument for another). A bare label without acoustic detail is weak evidence. Judge from the acoustic properties it describes as well as from its labels.
+- consistent: what (A) describes (its labels or its acoustic properties) could plausibly be produced by the visible sources or their activity, or by sources that a scene like this normally contains.
+- conflict: only when BOTH hold: (A) describes a specific, clearly audible sound whose acoustic properties neither the visible sources nor anything plausible in this kind of scene could produce; AND visible sources that are evidently producing sound in (B) have nothing acoustically compatible in (A).
+- unknown: anything else, e.g. silence or near-silence, a bare label that disagrees with the visuals but gives no acoustic detail that rules them out, a sound that could come from off-screen, or whenever you are unsure.
+A difference in wording, or a label naming a different but acoustically similar source, is not a conflict. When in doubt, answer unknown."""
+
+# V2: V1's reading of (A) plus an explicit step-by-step decision (V1's "both must hold" was often ignored:
+# extra or off-screen sounds next to the visible source's own sound were called a conflict).
+PREDIAG_JUDGE_CRITERIA_V2 = """How to read (A): the blind listener hears the audio with no frames. It often names the wrong source for an ordinary sound, typically another source with similar acoustics (one engine, motor or machine for another; one kind of voice, call or cry for another; one instrument for another). A bare label without acoustic detail is weak evidence. Judge from the acoustic properties it describes as well as from its labels.
+Soundtracks often contain sounds with no visible source: people or animals off-screen, the person filming, background music or narration added to the video, ambient noise of the place. These are normal and are not a conflict by themselves.
+Decide in this order and stop at the first step that applies:
+1. Which visible sources in (B) are evidently producing sound (e.g. someone speaking, singing or crying, an engine running, an instrument being played, water flowing, an animal calling)? If none, the soundtrack may come entirely from off-screen sources: answer unknown, or consistent if (A) fits the kind of place shown.
+2. Is anything in (A), by its labels or by its acoustic properties, plausibly the sound of one of those visible sources (allowing for an acoustically similar mislabel)? If yes: consistent, even if (A) also contains other sounds.
+3. Otherwise, conflict only if (A) is a clear, specific description and none of it could be produced by those visible sources; if (A) is vague, a bare label, or near-silent, answer unknown.
+A difference in wording is not a conflict. When in doubt, answer unknown."""
+
+PREDIAG_JUDGE_CRITERIA = {"v0": PREDIAG_JUDGE_CRITERIA_V0, "v1": PREDIAG_JUDGE_CRITERIA_V1,
+                         "v2": PREDIAG_JUDGE_CRITERIA_V2}
+
+
+def prediag_judge_messages(blind_text: str, visual_text: str, criteria: str = "v1") -> List[Dict[str, str]]:
+    """Messages for the question-free pre-diagnosis judge (one call per clip)."""
+    user = "\n".join([
+        "(A) blind listening, audio only:", str(blind_text or "").strip(), "",
+        "(B) visual only, no audio:", str(visual_text or "").strip(), "",
+        "Criteria:", PREDIAG_JUDGE_CRITERIA[criteria], "",
+        "Reply with 1-4 sentences of reasoning, then a final line `Pre-diagnosis: consistent|conflict|unknown`.",
+    ])
+    return [{"role": "system", "content": PREDIAG_JUDGE_SYSTEM}, {"role": "user", "content": user}]
+
+
+# ---- generic pre-diagnosis, dev tuning round 2 (2026-12-23): P1 query, P2 judge, P4 hypothesis rules ------
+# P1: the legacy whole-clip query collapsed into a bare AudioSet-style label in 110/111 AVHBench dev clips
+#     ("Labels with acoustic features: ... -> Helicopter"); this query gave full descriptions in 111/111.
+PREDIAG_AUDIO_QUERY_GENERIC = (
+    "In two to four full sentences, describe what you hear in this clip: the kinds of sounds, their "
+    "timbre, pitch, loudness and rhythm, how they change over time, and whether there is speech, music, "
+    "silence or background noise. Then list up to three possible sources for each main sound, most likely "
+    "first, each with a confidence (high/medium/low); if the sound could come from several similar "
+    "sources, say so. Do not answer with a bare list of labels."
+)
+PREDIAG_JUDGE_VERSION = "v2"
+
+# P4: the judgment is a hypothesis that tells the Planner what to check, never the answer itself.
+PREDIAG_RULES_GENERIC_JUDGED = '''
+### Pre-diagnosis (done automatically before your first turn)
+Two independent observations of the whole clip are appended to the question, under 'Pre-diagnosis evidence': (A) `audio_observer` heard the audio with no frames; (B) `segment_observer` saw the frames with NO audio. A separate judge that did not see the question compared them and labelled the clip consistent, conflict or unknown. Treat that label as a hypothesis about the clip, not as an answer:
+- conflict: the soundtrack may not belong to the visuals, but the blind listener often mislabels sounds. Before any conclusion about what is heard, or about how the sound relates to the visuals, run one closed-set check: call `audio_observer` with `candidates` = the sound the visible source would make AND the sounds described in (A). Conclude from that check.
+- consistent: you may use the visible sources to choose between the blind listener's candidates; still follow the rules above for what the question needs.
+- unknown: gather evidence with the tools, following the rules above.
+Conclusions about what is seen always rest on visual evidence. If the question needs neither kind of audio evidence, the pre-diagnosis does not change how you observe.
+'''
+
+PREDIAG_GENERIC_REQUEST_JUDGED = (
+    "Start your reply with the line `Evidence needed: heard|seen|relation|heard+seen|neither` for the question, "
+    "followed by one sentence saying why; then say what the pre-diagnosis label implies for this question and "
+    "continue as the protocol says (call a tool or finish). Never reply with empty content."
+)
+
+
+def parse_judge_reply(text: str) -> Dict[str, Optional[str]]:
+    """{"judgment", "reason"} from a prediag_judge_messages reply (the LAST judgment line counts)."""
+    m = None
+    for m in PREDIAG_JUDGMENT_RE.finditer(text or ""):
+        pass
+    reason = (text or "")[: m.start()].strip() if m else (text or "").strip()
+    return {"judgment": m.group(1).lower() if m else None, "reason": re.sub(r"\s+", " ", reason)[:1200]}
+
+
+def generic_enabled() -> bool:
+    policy = avdiag_policy()
+    return bool(policy and policy.get("rules") == GENERIC_RULES)
+
+
+def avdiag_reason_prompt_generic_v1() -> str:
+    from vcs.prompts import VCS_REASON_PROMPT
+    return VCS_REASON_PROMPT + AVDIAG_GENERIC_RULES_V1
+
+
+def normalize_evidence(value: Any) -> Optional[str]:
+    """One of EVIDENCE_LABELS, or None."""
+    if not isinstance(value, str):
+        return None
+    m = re.fullmatch(r"\s*[*`\"']*" + _EVIDENCE_PATTERN + r"[*`\"'.]*\s*", value, flags=re.I)
+    return re.sub(r"\s+", "", m.group(1).lower()) if m else None
+
+
+def parse_evidence_needed(text: str) -> Optional[str]:
+    """The Planner's `Evidence needed:` declaration (logged only; never triggers a check)."""
+    m = EVIDENCE_NEEDED_RE.search(text or "")
+    return re.sub(r"\s+", "", m.group(1).lower()) if m else None
+
+
+def generic_finish_guard(tool_name: str, arguments: Dict[str, Any], blind_done: bool, verified: bool,
+                         already_deferred: bool, turns_left: int,
+                         prediag_judgment: Optional[str] = None) -> Optional[Dict[str, str]]:
+    """Defer a ``finish`` whose declared evidence basis was not collected (generic_v1; once per session).
+
+    Uses only the Planner's ``evidence_basis`` and the session's evidence log, never the question:
+      - basis needs hearing (heard / relation / heard+seen) but no blind listening happened -> "no_blind_listening";
+      - basis is relation but no closed-set check (>= 2 candidates) happened             -> "no_closed_set_check";
+      - the automatic pre-diagnosis said conflict, basis is heard / heard+seen, no check  -> "prediag_conflict_unverified".
+    Returns {"reason", "evidence_basis", "message"} or None. Never fires while < 2 turns remain.
+    """
+    policy = avdiag_policy()
+    if not policy or policy.get("rules") != GENERIC_RULES or not policy.get("finish_guard", True):
+        return None
+    if (tool_name or "").lower() != "finish" or already_deferred or turns_left < 2:
+        return None
+    basis = normalize_evidence((arguments or {}).get(EVIDENCE_BASIS_ARG))
+    if basis in NEEDS_BLIND and not blind_done:
+        return {"reason": "no_blind_listening", "evidence_basis": basis, "message": (
+            f"[finish deferred by AVDiag] Your evidence_basis is '{basis}', but you have not listened with "
+            f"`{BLIND_TOOL}` yet. Visual evidence alone cannot establish what is heard. Listen first with an "
+            "open, neutral query, then finish (or change evidence_basis if the answer does not depend on the sound).")}
+    if basis == "relation" and not verified:
+        return {"reason": "no_closed_set_check", "evidence_basis": basis, "message": (
+            f"[finish deferred by AVDiag] Your evidence_basis is 'relation', but no closed-set check has been run. "
+            f"Call `{BLIND_TOOL}` once with `candidates` listing the sound the visible source would make and every "
+            "different sound source reported by any observer, then finish: conclude that the sound does not belong "
+            "to the visuals only if the visible source's sound is rated inconsistent and another candidate or "
+            "\"none of these\" fits better.")}
+    if prediag_judgment == "conflict" and basis in ("heard", "heard+seen") and not verified:
+        return {"reason": "prediag_conflict_unverified", "evidence_basis": basis, "message": (
+            f"[finish deferred by AVDiag] The pre-diagnosis labelled this clip 'conflict', a hypothesis that may come "
+            f"from a mislabelled blind result, and your answer rests on what is heard. Call `{BLIND_TOOL}` once with "
+            "`candidates` listing the sound the visible source would make and the sounds described in (A), then "
+            "finish based on that check.")}
+    return None

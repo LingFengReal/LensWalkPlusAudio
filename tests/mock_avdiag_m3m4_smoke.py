@@ -4,7 +4,7 @@ No GPU, no network; writes only under a fresh /var/tmp directory.
 Three questions (audio / visual / alignment) on ONE video run concurrently:
   - the two pre-diagnosis observations (blind listening + visual-only segment) are executed once and shared;
   - the visual-only request carries frames, no audio, audio_qa=False;
-  - every Planner conversation starts with the synthetic pre-diagnosis turn; the first-turn judgment is logged;
+  - every Planner question carries the pre-diagnosis evidence block (no synthetic turn); the first-turn judgment is logged;
   - a Planner attempt to pass avdiag_visual_only is stripped (its segment call still carries audio);
   - the audio-visual observer gets the M4 system prompt and its tags are counted.
 Run:  PYTHONPATH=. python tests/mock_avdiag_m3m4_smoke.py
@@ -38,9 +38,10 @@ class Completions:
         if kw.get("tools"):
             msgs = kw["messages"]
             user = msgs[1]["content"]
-            assert msgs[2]["role"] == "assistant" and msgs[2]["tool_calls"][0]["id"] == "avdiag_prediag_0", msgs[2]
+            assert "Pre-diagnosis evidence" in user and "[(B) visual only, no audio]" in user, user
+            assert not any(str(m.get("tool_call_id", "")).startswith("avdiag_prediag_") for m in msgs)
             n_tool = sum(m.get("role") == "tool" for m in msgs)
-            if n_tool == 2:   # first turn: judge, then one tagged AV look (with a forged visual-only switch)
+            if n_tool == 0:   # first turn: judge, then one tagged AV look (with a forged visual-only switch)
                 return Resp(Msg("THINK: A hears a sine tone, B sees a blue screen. Pre-diagnosis: conflict",
                                 [call(1, "segment_observer", {"interval": IV, "query": "Describe the scene.",
                                                               "avdiag_visual_only": True})]))
@@ -129,9 +130,13 @@ def main():
     for sid, c in conv.items():
         sysmsg = c["chat_history"][0]["content"]
         assert "Audio Source Tags" in sysmsg and "Pre-diagnosis (done automatically" in sysmsg
-        tools = [m for m in c["chat_history"] if m.get("role") == "tool"]
-        assert tools[0]["content"].startswith("[pre-diagnosis (A) blind listening") and "sine tone" in tools[0]["content"]
-        assert tools[1]["content"].startswith("[pre-diagnosis (B) visual only") and "blue screen" in tools[1]["content"]
+        roles = [m["role"] for m in c["chat_history"]]
+        assert roles[:3] == ["system", "user", "assistant"], roles          # no synthetic pre-diagnosis turn
+        user = c["chat_history"][1]["content"]
+        user = user if isinstance(user, str) else " ".join(p.get("text", "") for p in user)
+        assert "[(A) blind listening, audio only]" in user and "A steady 440 Hz sine tone" in user, user
+        assert "[(B) visual only, no audio] A static blue screen" in user, user
+        assert c["chat_history"][2]["content"].strip(), "first Planner turn must not be empty"
         pd = c["avdiag"]["pre_diagnosis"]
         assert pd["state"] == "done" and pd["judgment"] == "conflict" and pd["error"] is None, pd
         shared.append(pd["shared_cached_observations"])

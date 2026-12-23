@@ -368,6 +368,12 @@ def prepare(dataset, annotations, video_root, output, *, answers_path=None,
     return manifest
 
 
+# Unified audio-visual QA format written by the benchmark adapters in MultiTest/bench_common (2026-12-14).
+# Same integrity fields as lenswalk_paper_qa_v1; the infer loop keeps only AV_QA_SESSION_FIELDS of each row.
+AV_QA_KIND = "lenswalk_av_qa_v1"
+AV_QA_SESSION_FIELDS = ("id", "question", "video_path", "duration", "question_type", "answer")
+
+
 def verify_prepared(path):
     """Reject changed prepared QA/media/ASR before an inference request is sent."""
     path = Path(path)
@@ -375,7 +381,7 @@ def verify_prepared(path):
     if not manifest_path.is_file():
         return None
     manifest = json.loads(manifest_path.read_text())
-    if manifest.get("kind") != "lenswalk_paper_qa_v1":
+    if manifest.get("kind") not in ("lenswalk_paper_qa_v1", AV_QA_KIND):
         return None
     if hashlib.sha256(path.read_bytes()).hexdigest() != manifest["output_sha256"]:
         raise ValueError("Prepared QA changed after preparation; create a new experiment")

@@ -15,7 +15,7 @@ from vcs.vcs_utils import StopException, encode_video, strip_image_urls
 from vcs.data_models import SubjectRegistryState
 import vcs.prompts as prompts
 from benchmarks.benchmarks import load_benchmark
-from benchmarks.paper_benchmarks import verify_prepared
+from benchmarks.paper_benchmarks import verify_prepared, AV_QA_KIND, AV_QA_SESSION_FIELDS
 from threading import Lock
 from utils.static_analysis import summarize_tool_calls
 from utils.eval_utils import eval_open_ended
@@ -63,6 +63,9 @@ class ScriptArgs:
     subject_registry: Optional[bool] = field(default=False)
     subtitle_root: Optional[str] = field(default="")
     use_subtitle: Optional[bool] = field(default=False)
+    # False: no in-loop scoring (score stays 0; never calls the external open-ended judge). Benchmark
+    # scoring is done offline by the benchmark adapter (MultiTest/bench_common).
+    inline_score: Optional[bool] = field(default=True)
 
 
 
@@ -79,6 +82,9 @@ def _resolve_prompt(ref: str, **fmt_kwargs) -> str:
     elif ref == "VCS_REASON_PROMPT_AVDIAG_V2_FREE":
         from utils.avdiag import avdiag_reason_prompt_v2_free
         prompt = avdiag_reason_prompt_v2_free()
+    elif ref == "VCS_REASON_PROMPT_AVDIAG_GENERIC_V1":
+        from utils.avdiag import avdiag_reason_prompt_generic_v1
+        prompt = avdiag_reason_prompt_generic_v1()
     else:
         prompt = getattr(prompts, ref, ref)
     if fmt_kwargs:
@@ -188,6 +194,14 @@ def main():
         if t.get("type") == "function"
     ]
     has_finish_tool = "finish" in tool_names
+    from utils.avdiag import generic_enabled, EVIDENCE_BASIS_ARG
+    GENERIC = generic_enabled()
+    if GENERIC:
+        finish_schema = next((t["function"] for t in (vcs_agent.tool_format_schema or [])
+                              if t.get("function", {}).get("name") == "finish"), None)
+        if not finish_schema or EVIDENCE_BASIS_ARG not in finish_schema.get("parameters", {}).get("properties", {}):
+            raise ValueError("AVDiag generic_v1 needs a finish tool with an evidence_basis argument "
+                             "(tool_configs/vcs_av_generic_v1.yaml)")
     has_stitched_tool = "stitched_observer" in tool_names
     print(f"Loaded tool schemas: {', '.join(tool_names)}")
     run_settings = {
@@ -522,6 +536,10 @@ def main():
         shuffle=True,
         shuffle_seed=42,
     )
+    if paper_manifest and paper_manifest.get("kind") == AV_QA_KIND:
+        # Unified AV-QA format (MultiTest/bench_common): meta / answer_format / group_id / split are for
+        # scoring and analysis only and never reach the session (so they cannot reach any model).
+        ds = [{k: v for k, v in item.items() if k in AV_QA_SESSION_FIELDS} for item in ds]
 
 
     acc = 0
@@ -759,7 +777,9 @@ def main():
                 {},
             )
             session["output_text"] = last_msg.get("content", "")
-        if session["question_type"] == "open-ended":
+        if not args.inline_score:
+            session["score"] = 0.0
+        elif session["question_type"] == "open-ended":
             if session["output_text"] is not None:
                 if len(session["output_text"]) == len(session["gt"]):
                     session["score"] = 1.0 if session["output_text"].lower() == session["gt"].lower() else 0.0
@@ -825,11 +845,20 @@ def main():
                     "heard": sum(t["heard"] for t in tags),
                     "inferred_from_visual": sum(t["inferred_from_visual"] for t in tags),
                 }
+            if GENERIC:
+                conversation_record["avdiag"]["generic"] = {
+                    "rules": "generic_v1",
+                    "evidence_needed": session.get("avdiag_evidence_needed"),
+                    "evidence_needed_turn": session.get("avdiag_evidence_needed_turn"),
+                    "evidence_basis": session.get("avdiag_evidence_basis"),
+                    "deferrals": session.get("avdiag_deferrals", []),
+                }
             if PREDIAG:
                 conversation_record["avdiag"]["pre_diagnosis"] = {
                     "state": session.get("avdiag_prediag_state"),
                     "shared_cached_observations": session.get("avdiag_prediag_shared"),
                     "judgment": session.get("avdiag_prediag_judgment"),
+                    "judge_reason": session.get("avdiag_prediag_judge_reason"),
                     "error": session.get("avdiag_prediag_error"),
                 }
         with open(conversations_file, "a", encoding="utf-8") as _cf:
@@ -876,7 +905,27 @@ def main():
             if err is not None:
                 raise RuntimeError(f"AVDiag pre-diagnosis {call['name']} failed: {err}")
             results.append({"name": call["name"], "arguments": call["arguments"], "text": text})
-        return {"results": results}
+        judge = None
+        if GENERIC:
+            # P2 (2026-12-23): one question-free consistency judgment per clip by the Planner model.
+            from utils.avdiag import PREDIAG_JUDGE_VERSION, parse_judge_reply, prediag_judge_messages, BLIND_TOOL
+            blind = next(r["text"] for r in results if r["name"] == BLIND_TOOL)
+            visual = next(r["text"] for r in results if r["name"] != BLIND_TOOL)
+            msgs = prediag_judge_messages(blind, visual, PREDIAG_JUDGE_VERSION)
+            started = time.time()
+            reply = _chat_task(msgs, set())
+            if reply is None:
+                raise RuntimeError("AVDiag pre-diagnosis judge call failed")
+            judge = parse_judge_reply(reply.content or "")
+            judge["version"] = PREDIAG_JUDGE_VERSION
+            with tool_log_lock:
+                with open(callback_log_file, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({
+                        "session_id": item.get('id'), "tool_name": "avdiag_prediag_judge",
+                        "tool_args": {"version": PREDIAG_JUDGE_VERSION}, "result": reply.content,
+                        "avdiag_prediag": True, "start_time": started, "end_time": time.time(),
+                        "duration": time.time() - started, "error": None}, ensure_ascii=False) + "\n")
+        return {"results": results, "judge": judge}
 
     def _mark_ready(session: dict) -> None:
         """Queue a session for its first Planner turn, running the M3 pre-diagnosis first if enabled."""
@@ -899,11 +948,16 @@ def main():
         all_futures.add(fut)
 
     def _apply_prediag(session: dict, fut) -> None:
-        from utils.avdiag import prediag_messages
+        from utils.avdiag import append_prediag
         _ensure_initial_history(session)
         try:
             out = fut.result()
-            session["chat_history"].extend(prediag_messages(out["results"]))
+            append_prediag(session["chat_history"], out["results"], session["item"].get("question", ""),
+                           judge=out.get("judge"))
+            if out.get("judge") is not None:
+                # P2: the clip-level judgment replaces the Planner's own Pre-diagnosis line.
+                session["avdiag_prediag_judgment"] = out["judge"]["judgment"] or "unknown"
+                session["avdiag_prediag_judge_reason"] = out["judge"]["reason"]
             session["avdiag_prediag_state"] = "done"
             session["avdiag_blind_done"] = True   # M2-hard: neutral blind evidence already collected
         except Exception as exc:
@@ -1078,6 +1132,13 @@ def main():
                         # AVDiag M3: the Planner's consistency judgment, from its first turn after the pre-diagnosis.
                         from utils.avdiag import parse_prediag_judgment
                         session["avdiag_prediag_judgment"] = parse_prediag_judgment(output_message.content or "")
+                    if GENERIC and session.get("avdiag_evidence_needed") is None:
+                        # generic_v1: the Planner's own statement of which evidence the question needs (log only).
+                        from utils.avdiag import parse_evidence_needed
+                        needed = parse_evidence_needed(output_message.content or "")
+                        if needed:
+                            session["avdiag_evidence_needed"] = needed
+                            session["avdiag_evidence_needed_turn"] = session["turn_cnt"]
 
                 tool_specs = []
                 if tool_calls:
@@ -1101,11 +1162,30 @@ def main():
                         if isinstance(parsed, dict) and isinstance(parsed.get("arguments"), dict):
                             # AVDiag M3: the visual-only switch is internal; the Planner can never turn audio off.
                             parsed["arguments"].pop(VISUAL_ONLY_ARG, None)
-                        rejection = guard_message(
-                            tool_name, (parsed.get("arguments") if isinstance(parsed, dict) else None) or {},
-                            session["item"]["question"], session.get("avdiag_blind_done", False))
+                        call_args = (parsed.get("arguments") if isinstance(parsed, dict) else None) or {}
                         finish_deferral = False
-                        if not rejection:
+                        if GENERIC:
+                            # generic_v1: checks use only the Planner's declaration + collected evidence.
+                            from utils.avdiag import generic_finish_guard, normalize_evidence
+                            rejection = None
+                            if (tool_name or "").lower() == "finish":
+                                session["avdiag_evidence_basis"] = normalize_evidence(call_args.get(EVIDENCE_BASIS_ARG))
+                                deferral = generic_finish_guard(
+                                    tool_name, call_args, session.get("avdiag_blind_done", False),
+                                    session.get("avdiag_verified", False), session.get("avdiag_finish_deferred", 0) > 0,
+                                    args.max_turns - session["turn_cnt"] - 1,
+                                    prediag_judgment=session.get("avdiag_prediag_judgment") if PREDIAG else None)
+                                if deferral:
+                                    rejection = deferral["message"]
+                                    finish_deferral = True
+                                    session["avdiag_finish_deferred"] = session.get("avdiag_finish_deferred", 0) + 1
+                                    session.setdefault("avdiag_deferrals", []).append(
+                                        {"turn": session["turn_cnt"], "reason": deferral["reason"],
+                                         "evidence_basis": deferral["evidence_basis"]})
+                        else:
+                            rejection = guard_message(tool_name, call_args, session["item"]["question"],
+                                                      session.get("avdiag_blind_done", False))
+                        if not rejection and not GENERIC:
                             # AVDiag v2: defer an unverified finish on an alignment question (once).
                             rejection = finish_guard_message(
                                 tool_name, session["item"]["question"], session.get("avdiag_verified", False),

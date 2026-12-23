@@ -322,12 +322,20 @@ def test_prediag_calls_and_messages():
     assert calls[1]["arguments"][avdiag.VISUAL_ONLY_ARG] is True
     opts = parse_options(AUDIO_Q)
     assert not named_classes(avdiag.PREDIAG_AUDIO_QUERY + avdiag.PREDIAG_VISUAL_QUERY, opts)   # neutral
-    msgs = avdiag.prediag_messages([{**c, "text": f"obs{i}"} for i, c in enumerate(calls)])
-    assert [m["role"] for m in msgs] == ["assistant", "tool", "tool", "user"]
-    ids = [c["id"] for c in msgs[0]["tool_calls"]]
-    assert ids == [msgs[1]["tool_call_id"], msgs[2]["tool_call_id"]]
-    assert avdiag.VISUAL_ONLY_ARG not in msgs[0]["tool_calls"][1]["function"]["arguments"]
-    assert msgs[1]["content"].startswith("[pre-diagnosis (A) blind listening") and msgs[2]["content"].endswith("obs1")
+    results = [{**c, "text": f"obs{i}"} for i, c in enumerate(calls)]
+    text = avdiag.prediag_text(results, AUDIO_Q)
+    assert "[(A) blind listening, audio only] obs0" in text and "[(B) visual only, no audio] obs1" in text
+    assert "AUDIO question" in text and "Pre-diagnosis: consistent|conflict|unknown" in text
+    assert avdiag.VISUAL_ONLY_ARG not in text
+    assert "VISUAL question" in avdiag.prediag_text(results, AUDIO_Q.replace("audio content", "visual content"))
+    # appended to the existing user turn: no synthetic assistant / tool messages
+    hist = [{"role": "system", "content": "s"}, {"role": "user", "content": AUDIO_Q}]
+    avdiag.append_prediag(hist, results, AUDIO_Q)
+    assert [m["role"] for m in hist] == ["system", "user"]
+    assert hist[1]["content"].startswith(AUDIO_Q) and hist[1]["content"].endswith("Never reply with empty content.")
+    hist = [{"role": "system", "content": "s"}, {"role": "user", "content": [{"type": "text", "text": "q"}]}]
+    avdiag.append_prediag(hist, results, "q")
+    assert len(hist[1]["content"]) == 2 and "obs1" in hist[1]["content"][1]["text"]
 
 
 def test_parse_prediag_judgment():
